@@ -47,3 +47,28 @@ test("只从回环代理接受 X-Real-IP，忽略由请求方提供的转发链"
   expect(ip("127.0.0.1","203.0.113.1")).toBe("203.0.113.1");
   expect(ip("127.0.0.1","invalid")).toBe("127.0.0.1");
 });
+
+test("按北京时间归日，跨日续玩每天只算一局，两次模型调用仍只算一个操作",async()=>{
+  const log=new AuditLog(mkdtempSync(join(tmpdir(),"audit-days-")));
+  try {
+    for(const at of ["2026-12-01T15:59:59.999Z","2026-12-01T16:00:00.000Z","2026-12-01T16:00:01.000Z"]){
+      const id=log.start("story","文游","提交行动",at,"127.0.0.1");
+      log.attachStory(id,"amy","stall","书摊","提交行动");
+      const client=auditedProvider({chat:async()=>({content:"ok"})},"deepseek","demo");
+      if(at.endsWith("01.000Z")) await auditScope.run({log,id},async()=>{
+        await client.chat({messages:[]});await client.chat({messages:[]});
+      });
+    }
+    const end=new Date("2026-12-01T17:00:00Z");
+    const days=log.daily(new URLSearchParams(),end).days;
+    expect(days).toHaveLength(7);
+    expect(days.slice(-2)).toEqual([
+      {day:"2026-12-01",operations:1,stories:1,calls:0},
+      {day:"2026-12-02",operations:2,stories:1,calls:2}
+    ]);
+    expect(days[0]).toMatchObject({operations:0});
+    expect(log.page(new URLSearchParams("day=2026-12-02&metric=stories")).rows[0]).toMatchObject({operations:2});
+    expect(log.page(new URLSearchParams("day=2026-12-02&metric=calls")).rows[0]).toMatchObject({operations:1});
+    expect(()=>log.page(new URLSearchParams("day=2026-02-30"))).toThrow();
+  } finally {log.db.close();}
+});

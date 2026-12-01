@@ -442,7 +442,9 @@ export function createApp(config: RuntimeConfig = loadRuntimeConfig(), options: 
         const admin = (await accountStore()).current(sessionKey(request) || "");
         if (!admin) reject(401,"请先登录");
         if (admin.role !== "admin") reject(403,"需要管理员");
-        writeJson(response,200,getAudit().page(url.searchParams),corsHeaders);
+        const log = getAudit();
+        const result = url.searchParams.get("view")==="daily" ? log.daily(url.searchParams,now()) : log.page(url.searchParams);
+        writeJson(response,200,result,corsHeaders);
         return;
       }
       if (

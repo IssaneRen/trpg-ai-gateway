@@ -17,6 +17,17 @@ export function auditIp(req:IncomingMessage) {
   return peer || null;
 }
 
+const dayMs = 86400000;
+const beijingOffset = 8 * 3600000;
+const storySession = "kind='story' AND label!='文游'";
+
+function dayStart(day:string) {
+  const timestamp = Date.parse(day+"T00:00:00Z");
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(day) || !Number.isFinite(timestamp) ||
+      new Date(timestamp).toISOString().slice(0,10)!==day) reject(400,"无效日期");
+  return timestamp - beijingOffset;
+}
+
 export class AuditLog {
   readonly db:DatabaseSync;
   constructor(dir:string) {
@@ -28,6 +39,7 @@ export class AuditLog {
       CREATE TABLE IF NOT EXISTS records (
         id INTEGER PRIMARY KEY, session TEXT NOT NULL, kind TEXT NOT NULL, label TEXT NOT NULL, action TEXT NOT NULL,
         at TEXT NOT NULL, ip TEXT, account TEXT, status INTEGER, legacy INTEGER DEFAULT 0, eventId TEXT UNIQUE);
+      CREATE INDEX IF NOT EXISTS record_at ON records(at);
       CREATE INDEX IF NOT EXISTS record_session ON records(session,id);
       CREATE TABLE IF NOT EXISTS calls (id INTEGER PRIMARY KEY,record INTEGER NOT NULL,provider TEXT NOT NULL,model TEXT NOT NULL,at TEXT NOT NULL,result TEXT NOT NULL);
       CREATE INDEX IF NOT EXISTS record_calls ON calls(record,id);
@@ -67,6 +79,25 @@ export class AuditLog {
   end(id:number,status:number) {
     this.db.prepare("UPDATE records SET status=? WHERE id=?").run(status,id);
   }
+  daily(params:URLSearchParams, now:Date) {
+    const today = new Date(now.getTime()+beijingOffset).toISOString().slice(0,10);
+    const end = params.get("end") || today;
+    const last = dayStart(end);
+    if (end > today) reject(400,"不能查看未来日期");
+    const first = last-6*dayMs;
+    const snapshot = Number(this.db.prepare("SELECT coalesce(max(id),0) AS n FROM records").get()!.n);
+    const rows = this.db.prepare(`SELECT date(at,'+8 hours') AS day, count(*) AS operations,
+      sum((SELECT count(*) FROM calls WHERE record=records.id)) AS calls,
+      count(DISTINCT CASE WHEN ${storySession} THEN session END) AS stories
+      FROM records WHERE at>=? AND at<? AND id<=? GROUP BY day`).all(
+        new Date(first).toISOString(),new Date(last+dayMs).toISOString(),snapshot);
+    const days = Array.from({length:7},(_,i)=>{
+      const day = new Date(first+i*dayMs+beijingOffset).toISOString().slice(0,10);
+      return rows.find(row=>row.day===day) ?? {day,operations:0,calls:0,stories:0};
+    });
+    const earliest = this.db.prepare("SELECT date(min(at),'+8 hours') AS day FROM records").get()!.day;
+    return {days,snapshot,today,earliest};
+  }
   page(params:URLSearchParams) {
     const number=(key:string,fallback:number)=>{
       const raw=params.get(key); if(raw===null) return fallback;
@@ -78,8 +109,17 @@ export class AuditLog {
     const snapshot=Math.min(number("snapshot",latest),latest);
     const session=params.get("session");
     const ai=params.get("kind")==="ai";
-    const filter=session ? "id<=? AND session=?" : ai ? "id<=? AND kind!='web'" : "id<=?";
-    const args=session ? [snapshot,session] : [snapshot];
+    let filter=session ? "id<=? AND session=?" : ai ? "id<=? AND kind!='web'" : "id<=?";
+    const args:(number|string)[]=session ? [snapshot,session] : [snapshot];
+    const day=params.get("day");
+    if(day){
+      const start=dayStart(day);
+      filter+=" AND at>=? AND at<?";
+      args.push(new Date(start).toISOString(),new Date(start+dayMs).toISOString());
+    }
+    const metric=params.get("metric");
+    if(metric==="stories") filter+=" AND "+storySession;
+    if(metric==="calls") filter+=" AND EXISTS (SELECT 1 FROM calls WHERE record=records.id)";
     const count=Number(this.db.prepare(`SELECT count(${session ? "*" : "DISTINCT session"}) AS n FROM records WHERE ${filter}`).get(...args)!.n);
     const pages=Math.max(1,Math.ceil(count/20));
     const page=Math.min(Math.max(1,number("page",1)),pages);
