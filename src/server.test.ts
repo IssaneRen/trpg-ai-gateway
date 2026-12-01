@@ -469,6 +469,63 @@ async function withServer<T>(
   }
 }
 
+describe("FU shared writing desks", () => {
+  it("merges four independent writers, replays retries and enforces membership across restarts", async () => {
+    const { Accounts } = await import("./auth/accounts.js");
+    const Y = await import("yjs");
+    const fixture = createFixture();
+    const accounts = await Accounts.open(fixture.config);
+    const names = ["owner", "bob", "cici", "dan", "outside"];
+    const clients = await Promise.all(names.map(async name => {
+      await accounts.create(name, name, "test-password");
+      return { cookie: "__Host-issane=" + await accounts.login(name, "test-password"), "x-fu-account": name };
+    }));
+    accounts.db.close();
+    const desks = "/api/writing/tables";
+    const path = desks + "/owner";
+    const docs = names.slice(0,4).map(name => {
+      const doc = new Y.Doc();
+      doc.getText("notes").insert(0, name + " ");
+      doc.getMap("map").set(name, "mark");
+      return doc;
+    });
+    const updates = docs.map(doc => Buffer.from(Y.encodeStateAsUpdate(doc)));
+    await withServer(fixture.config, new FakeProvider(), async base => {
+      expect((await fetch(base + path)).status).toBe(401);
+      expect((await fetch(base + desks, { method:"POST", headers:clients[0] })).status).toBe(200);
+      const members = (headers: typeof clients[number], names: string[]) => fetch(base + path + "/members", {
+        method:"PUT", headers, body: JSON.stringify(names),
+      });
+      expect((await members(clients[0], names.slice(1,4))).status).toBe(200);
+      expect((await members(clients[1], ["outside"])).status).toBe(403);
+      const write = (i: number, body: Buffer) => fetch(base + path, {method:"POST", headers:clients[i], body:new Uint8Array(body)});
+      expect((await write(4,updates[0])).status).toBe(403);
+      const writes = await Promise.all(updates.map((update,i) => write(i,update)));
+      expect(writes.map(r=>r.status)).toEqual([200,200,200,200]);
+      expect((await write(0,updates[0])).status).toBe(200);
+      for (const [i,doc] of docs.entries()) {
+        const vector = Buffer.from(Y.encodeStateVector(doc)).toString("base64");
+        const remote = await (await fetch(base + path + "?vector=" + encodeURIComponent(vector), { headers:clients[i] })).json();
+        Y.applyUpdate(doc,Buffer.from(remote.snapshot,"base64"));
+        expect(doc.getText("notes").toString().trim().split(" ").sort()).toEqual(names.slice(0,4).sort());
+        expect(doc.getMap("map").size).toBe(4);
+        expect(await (await fetch(base + path + "?rev=" + remote.rev, {headers:clients[i]})).json()).toEqual({rev:remote.rev});
+      }
+      expect(new Set(docs.map(doc=>doc.getText("notes").toString())).size).toBe(1);
+      expect((await members(clients[0], ["bob","cici"])).status).toBe(200);
+      expect((await write(3,updates[3])).status).toBe(403);
+      expect((await fetch(base + path, {headers:{...clients[0], "x-fu-account":"bob"}})).status).toBe(403);
+    });
+    await withServer(fixture.config,new FakeProvider(),async base => {
+      expect((await fetch(base + path, {headers:clients[3]})).status).toBe(403);
+      const remote = await (await fetch(base + path, {headers:clients[1]})).json();
+      const reopened = new Y.Doc();
+      Y.applyUpdate(reopened,Buffer.from(remote.snapshot,"base64"));
+      expect(reopened.getText("notes").toString()).toBe(docs[0].getText("notes").toString());
+    });
+  });
+});
+
 describe("public music library", () => {
   it("keeps published scores across restarts, deduplicates retries and requires a session to publish", async () => {
     const fixture = createFixture({ workbenchRootDir: mkdtempSync(join(tmpdir(), "music-test-")) });

@@ -359,6 +359,7 @@ export function createApp(config: RuntimeConfig = loadRuntimeConfig(), options: 
 
   let opening: Promise<Accounts> | undefined;
   let accounts: Accounts | undefined;
+  let fuTables: import("./writing/fu-table.js").FuTables | undefined;
   let diary: ModuleDiary | undefined;
   let reading: ReadingCommunity | undefined;
   const accountStore = () =>
@@ -434,6 +435,47 @@ export function createApp(config: RuntimeConfig = loadRuntimeConfig(), options: 
           reject(403, "来源未授权");
         if (request.headers["sec-fetch-site"] === "cross-site")
           reject(403, "来源未授权");
+      }
+      if (url.pathname.startsWith("/api/writing/tables") && request.method !== "OPTIONS") {
+        const store = await accountStore();
+        const identity = () => {
+          const account = store.current(sessionKey(request) || "");
+          if (!account) reject(401, "请先登录");
+          if (request.headers["x-fu-account"] !== account.playerId) reject(403, "登录账号已改变，请刷新");
+          return String(account.playerId);
+        };
+        const user = identity();
+        fuTables ??= new (await import("./writing/fu-table.js")).FuTables(store.db);
+        const route = /^\/api\/writing\/tables(?:\/([a-z0-9._-]{1,64})(\/members)?)?$/.exec(url.pathname);
+        if (!route) reject(404, "共写桌不存在");
+        const [, owner, members] = route;
+        const method = request.method;
+        let result: unknown = { ok: true };
+        if (!owner && method === "GET") result = fuTables.list(user);
+        else if (!owner && method === "POST") fuTables.create(user);
+        else if (owner) {
+          const rev = fuTables.check(owner, user);
+          if (members) {
+            if (owner !== user) reject(403, "仅创建者可管理成员");
+            if (method === "GET") result = fuTables.members(owner);
+            else if (method === "PUT") {
+              const body = await readBoundedBody(request, 2048);
+              if (identity() !== owner) reject(403, "权限已改变");
+              let ids: unknown;
+              try { ids = JSON.parse(Buffer.from(body).toString("utf8")); }
+              catch { reject(400, "成员列表格式错误"); }
+              fuTables.setMembers(owner, ids);
+            } else reject(405, "不支持的操作");
+          } else if (method === "GET") {
+            result = url.searchParams.get("rev") === String(rev) ? { rev }
+              : { rev, snapshot: fuTables.changes(owner, url.searchParams.get("vector")) };
+          } else if (method === "POST") {
+            const delta = await readBoundedBody(request, 2 * 1024 * 1024);
+            fuTables.append(owner, identity(), delta);
+          } else reject(405, "不支持的操作");
+        } else reject(405, "不支持的操作");
+        writeJson(response, 200, result, corsHeaders);
+        return;
       }
       if (
         url.pathname.startsWith("/api/account") &&
