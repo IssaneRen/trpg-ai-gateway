@@ -17,6 +17,7 @@ export function auditIp(req:IncomingMessage) {
   return peer || null;
 }
 
+const chartDays = 30;
 const dayMs = 86400000;
 const beijingOffset = 8 * 3600000;
 const storySession = "kind='story' AND label!='文游'";
@@ -84,14 +85,14 @@ export class AuditLog {
     const end = params.get("end") || today;
     const last = dayStart(end);
     if (end > today) reject(400,"不能查看未来日期");
-    const first = last-6*dayMs;
+    const first = last-(chartDays-1)*dayMs;
     const snapshot = Number(this.db.prepare("SELECT coalesce(max(id),0) AS n FROM records").get()!.n);
     const rows = this.db.prepare(`SELECT date(at,'+8 hours') AS day, count(*) AS operations,
       sum((SELECT count(*) FROM calls WHERE record=records.id)) AS calls,
       count(DISTINCT CASE WHEN ${storySession} THEN session END) AS stories
       FROM records WHERE at>=? AND at<? AND id<=? GROUP BY day`).all(
         new Date(first).toISOString(),new Date(last+dayMs).toISOString(),snapshot);
-    const days = Array.from({length:7},(_,i)=>{
+    const days = Array.from({length:chartDays},(_,i)=>{
       const day = new Date(first+i*dayMs+beijingOffset).toISOString().slice(0,10);
       return rows.find(row=>row.day===day) ?? {day,operations:0,calls:0,stories:0};
     });

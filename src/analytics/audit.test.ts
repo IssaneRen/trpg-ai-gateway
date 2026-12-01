@@ -61,7 +61,11 @@ test("按北京时间归日，跨日续玩每天只算一局，两次模型调�
     }
     const end=new Date("2026-12-01T17:00:00Z");
     const days=log.daily(new URLSearchParams(),end).days;
-    expect(days).toHaveLength(7);
+    expect(days).toHaveLength(30);
+    expect(days[0].day).toBe("2026-11-03");
+    const previous=log.daily(new URLSearchParams("end=2026-11-02"),end).days;
+    expect(previous.map(row=>row.day).at(-1)).toBe("2026-11-02");
+    expect(previous[0].day).toBe("2026-10-04");
     expect(days.slice(-2)).toEqual([
       {day:"2026-12-01",operations:1,stories:1,calls:0},
       {day:"2026-12-02",operations:2,stories:1,calls:2}
