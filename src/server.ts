@@ -7,6 +7,7 @@ import { createServer, type IncomingMessage, type ServerResponse } from "node:ht
 import { readdir, readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { authenticateBearerToken, type AuthSession } from "./auth/tokens.js";
+import { storyProviders } from "./story/providers.js";
 import { createOpenAiCompatibleProvider } from "./ai/openai-compatible.js";
 import { ContentStore } from "./content/content-store.js";
 import type { BlogPostDocument } from "./content/content-types.js";
@@ -445,7 +446,7 @@ export function createApp(config: RuntimeConfig = loadRuntimeConfig(), options: 
           return String(user.playerId);
         };
         const owner = identity();
-        storyGame ??= new (await import("./story/game.js")).StoryGame(db.db, provider);
+        storyGame ??= new (await import("./story/game.js")).StoryGame(db.db, storyProviders(provider, config.ai.model));
         response.setHeader("Cache-Control", "private, no-store");
         let games;
         if (request.method === "GET") games = storyGame.catalog(owner);
@@ -461,7 +462,7 @@ export function createApp(config: RuntimeConfig = loadRuntimeConfig(), options: 
           if (!body || typeof body !== "object" || Array.isArray(body)) reject(400, "行动格式错误");
           games = await storyGame.play(owner, body, checkSession);
         } else reject(405, "不支持的操作");
-        writeJson(response, 200, {owner,games}, corsHeaders);
+        writeJson(response, 200, {owner,games,providers:storyGame.options()}, corsHeaders);
         return;
       }
       if (url.pathname.startsWith("/api/writing/tables") && request.method !== "OPTIONS") {

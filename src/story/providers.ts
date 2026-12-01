@@ -1,0 +1,38 @@
+import type { AiProvider } from "../types.js";
+
+type ModelOption = { id: string; label: string; model: string; client?: AiProvider };
+
+// Both optional providers support the Responses API. The browser only sees the public catalog.
+function responsesClient(url: string, model: string, key: string): AiProvider {
+  return { async chat({messages,signal}) {
+    const response = await fetch(url, {
+      method: "POST", signal,
+      headers: {authorization: "Bearer " + key, "content-type": "application/json"},
+      body: JSON.stringify({model, store:false, input:messages, text:{format:{type:"json_schema",
+        name:"story_turn", strict:true, schema:{
+          type:"object", additionalProperties:false, required:["text","choices","progress","consequences","closure","trigger"],
+          properties:{text:{type:"string"}, choices:{type:"array",items:{type:"string"}},
+            progress:{type:"integer"}, consequences:{type:"integer"}, closure:{type:"integer"}, trigger:{type:"string"}}
+        }
+      }}})
+    });
+    if (!response.ok) throw new Error("提供商请求失败");
+    const data = await response.json() as {status:string;output?:{type:string;content?:{type:string;text?:string}[]}[]};
+    if (data.status !== "completed") throw new Error("生成未完成");
+    const content = data.output?.filter(item=>item.type==="message")
+      .flatMap(item=>item.content ?? []).filter(item=>item.type==="output_text").map(item=>item.text).join("");
+    if (!content) throw new Error("提供商未返回正文");
+    return {content};
+  }};
+}
+
+export function storyProviders(deepseek: AiProvider, model: string, env = process.env): ModelOption[] {
+  const optional = (id:string, label:string, model:string, url:string, key?:string): ModelOption =>
+    ({id,label,model,client:key?.trim() ? responsesClient(url,model,key.trim()) : undefined});
+  return [
+    {id:"deepseek",label:"DeepSeek",model,client:deepseek},
+    optional("grok","Grok",env.STORY_GROK_MODEL || "grok-4.7","https://api.x.ai/v1/responses",env.XAI_API_KEY),
+    optional("codex","OpenAI Codex",env.STORY_CODEX_MODEL || "gpt-6.2-sol","https://api.openai.com/v1/responses",env.OPENAI_API_KEY)
+  ];
+}
+export type StoryProviders = ReturnType<typeof storyProviders>;
