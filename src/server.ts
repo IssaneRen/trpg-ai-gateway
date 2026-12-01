@@ -400,6 +400,7 @@ export function createApp(config: RuntimeConfig = loadRuntimeConfig(), options: 
           .filter((row) => row.role !== "admin")
           .map((row) => ({ id: String(row.id), name: String(row.nickname) }))
       : playerDirectory(config);
+  let storyGame: import("./story/game.js").StoryGame | undefined;
   const attempts = new Map<string, { n: number; until: number }>();
   const server = createServer(async (request, response) => {
     const corsHeaders = buildCorsHeaders(request, config.allowedOrigin);
@@ -435,6 +436,33 @@ export function createApp(config: RuntimeConfig = loadRuntimeConfig(), options: 
           reject(403, "来源未授权");
         if (request.headers["sec-fetch-site"] === "cross-site")
           reject(403, "来源未授权");
+      }
+      if (url.pathname === "/api/story" && request.method !== "OPTIONS") {
+        const db = await accountStore();
+        const identity = () => {
+          const user = db.current(sessionKey(request) || "");
+          if (!user) reject(401, "请先登录");
+          return String(user.playerId);
+        };
+        const owner = identity();
+        storyGame ??= new (await import("./story/game.js")).StoryGame(db.db, provider);
+        response.setHeader("Cache-Control", "private, no-store");
+        let games;
+        if (request.method === "GET") games = storyGame.catalog(owner);
+        else if (request.method === "POST") {
+          const checkSession = () => {
+            if (identity() !== request.headers["x-story-account"]) reject(403, "登录账号已改变，请刷新");
+          };
+          checkSession();
+          const bytes = await readBoundedBody(request, 4096);
+          let body;
+          try { body = JSON.parse(Buffer.from(bytes).toString("utf8")); }
+          catch { reject(400, "行动格式错误"); }
+          if (!body || typeof body !== "object" || Array.isArray(body)) reject(400, "行动格式错误");
+          games = await storyGame.play(owner, body, checkSession);
+        } else reject(405, "不支持的操作");
+        writeJson(response, 200, {owner,games}, corsHeaders);
+        return;
       }
       if (url.pathname.startsWith("/api/writing/tables") && request.method !== "OPTIONS") {
         const store = await accountStore();

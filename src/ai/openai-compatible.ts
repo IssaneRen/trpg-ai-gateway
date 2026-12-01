@@ -21,9 +21,10 @@ export function createOpenAiCompatibleProvider(
         messages: request.messages,
         temperature: request.temperature ?? 0.6
       };
-      console.log("[AI_PROMPT]", JSON.stringify(payload));
+      if (!request.privateContent) console.log("[AI_PROMPT]", JSON.stringify(payload));
       const response = await fetchImpl(`${baseUrl}/chat/completions`, {
         method: "POST",
+        signal: request.signal,
         headers: {
           authorization: `Bearer ${config.apiKey}`,
           "content-type": "application/json"
