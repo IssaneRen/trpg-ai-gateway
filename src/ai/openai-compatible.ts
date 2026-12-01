@@ -18,6 +18,9 @@ export function createOpenAiCompatibleProvider(
     async chat(request: ProviderChatRequest): Promise<ChatResponse> {
       const payload = {
         model: config.model,
+        ...(request.jsonResponse ? { response_format: { type: "json_object" } } : {}),
+        ...(request.jsonResponse && new URL(baseUrl).hostname === "api.deepseek.com"
+          ? { thinking: { type: "disabled" } } : {}),
         messages: request.messages,
         temperature: request.temperature ?? 0.6
       };

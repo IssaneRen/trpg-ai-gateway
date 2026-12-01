@@ -33,18 +33,21 @@ export class StoryGame {
         const last = story.turns.length + 1 === limit;
         const messages: ChatMessage[] = [{role:"system",content:
           "你是中文互动小说作者。剧本《"+story.title+"》，主角是"+story.role+"。"+stories.find(s=>s.id===story.id)!.direction+
-          " 全篇六回合，根据玩家行动推进，保持人物和物品连续，行动必须有可见后果。第二人称，约120至220字，不要代替玩家做下一步决定。"+
-          (last ? "本回为终章，给出具体结局，不留选项。" : "正文之后另起三行，每行用「> 」开头写一个可执行的短行动。")},
-          {role:"assistant",content:story.opening}];
+          " 已发生的开场：" + story.opening + "。全篇六回合，根据玩家行动推进，保持人物和物品连续，行动必须有可见后果。第二人称，约120至220字，不要代替玩家做下一步决定。"+
+          "输出 JSON 对象，text 是本回合正文，choices 是短行动字符串数组。"+
+          (last ? "本回为终章，给出具体结局，choices 为空数组。" : "给出三个可执行的短行动。")}];
         for (const turn of story.turns) messages.push({role:"user",content:turn.action},{role:"assistant",content:turn.text});
         messages.push({role:"user",content:action});
         let content: string;
-        try { content = (await this.provider.chat({messages, signal: AbortSignal.timeout(55000), privateContent: true})).content.trim(); }
+        try { content = (await this.provider.chat({messages, signal: AbortSignal.timeout(55000), privateContent: true, jsonResponse: true})).content.trim(); }
         catch { reject(502,"作者暂时断线了，请重试本回合。"); }
-        const lines = content.split(/\r?\n/);
-        const choices = lines.filter(s=>/^\s*>/.test(s)).slice(0,3).map(s=>s.replace(/^\s*>\s*/,"").trim()).filter(Boolean);
-        const text = lines.filter(s=>!/^\s*>/.test(s)).join("\n").trim();
-        if (!text || text.length > 6000) reject(502,"本回合未生成有效正文，请重试。");
+        let result;
+        try { result = JSON.parse(content); }
+        catch { reject(502,"本回合格式有误，请重试。"); }
+        const text = typeof result?.text === "string" ? result.text.trim() : "";
+        const choices: string[] = Array.isArray(result?.choices) ? result.choices
+          .filter((value: unknown) => typeof value === "string" && value.trim() && value.length <= 360).slice(0,3) : [];
+        if (!text || text.length > 6000 || (!last && !choices.length)) reject(502,"本回合未生成有效内容，请重试。");
         story.turns.push({action,text,choices:last ? [] : choices});
       }
       checkSession();

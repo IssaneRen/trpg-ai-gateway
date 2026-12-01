@@ -24,6 +24,7 @@ export interface ChatResponse {
 export interface ProviderChatRequest {
   signal?: AbortSignal;
   privateContent?: boolean;
+  jsonResponse?: boolean;
   messages: ChatMessage[];
   temperature?: number;
 }
