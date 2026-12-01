@@ -11,14 +11,16 @@ import { reject } from "../auth/accounts.js";
 
 export class FuTables {
   constructor(private db: DatabaseSync) {
-    db.exec(`CREATE TABLE IF NOT EXISTS fu_tables(owner TEXT PRIMARY KEY, rev INTEGER NOT NULL DEFAULT 0, snapshot BLOB);
+    db.exec(`CREATE TABLE IF NOT EXISTS fu_tables(owner TEXT PRIMARY KEY, rev INTEGER NOT NULL DEFAULT 0, snapshot BLOB, title TEXT NOT NULL DEFAULT '');
       CREATE TABLE IF NOT EXISTS fu_members(owner TEXT NOT NULL, member TEXT NOT NULL, PRIMARY KEY(owner, member));`);
+    if (!db.prepare("SELECT name FROM pragma_table_info('fu_tables') WHERE name='title'").get())
+      db.exec("ALTER TABLE fu_tables ADD COLUMN title TEXT NOT NULL DEFAULT ''");
   }
 
   list(user: string) {
     return this.db
       .prepare(
-        `SELECT t.owner, a.nickname FROM fu_tables t JOIN accounts a ON a.id=t.owner AND a.deleted=0
+        `SELECT t.owner, t.title, a.nickname FROM fu_tables t JOIN accounts a ON a.id=t.owner AND a.deleted=0
       WHERE t.owner=? OR EXISTS(SELECT 1 FROM fu_members m WHERE m.owner=t.owner AND m.member=?) ORDER BY a.nickname`,
       )
       .all(user, user);
