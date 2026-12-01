@@ -7,6 +7,8 @@ import { createServer, type IncomingMessage, type ServerResponse } from "node:ht
 import { readdir, readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { authenticateBearerToken, type AuthSession } from "./auth/tokens.js";
+import { AuditLog, auditIp, auditScope, auditedProvider } from "./analytics/audit.js";
+import { stories } from "./story/stories.js";
 import { storyProviders } from "./story/providers.js";
 import { createOpenAiCompatibleProvider } from "./ai/openai-compatible.js";
 import { ContentStore } from "./content/content-store.js";
@@ -109,14 +111,6 @@ function buildCorsHeaders(request: IncomingMessage, allowedOrigin: string): Reco
 
 function firstHeaderValue(value: string | string[] | undefined): string | undefined {
   return Array.isArray(value) ? value[0] : value;
-}
-
-function clientIp(request: IncomingMessage): string | undefined {
-  const realIp = firstHeaderValue(request.headers["x-real-ip"]);
-  if (realIp) return realIp;
-  const forwardedFor = firstHeaderValue(request.headers["x-forwarded-for"]);
-  if (forwardedFor) return forwardedFor.split(",")[0]?.trim();
-  return request.socket.remoteAddress;
 }
 
 function validateChatRequest(value: unknown): ChatRequest {
@@ -275,7 +269,7 @@ export interface CreateAppOptions {
 }
 
 export function createApp(config: RuntimeConfig = loadRuntimeConfig(), options: CreateAppOptions = {}) {
-  const provider = options.provider ?? createOpenAiCompatibleProvider(config.ai);
+  const provider = auditedProvider(options.provider ?? createOpenAiCompatibleProvider(config.ai), "deepseek", config.ai.model);
   const now = options.now ?? (() => new Date());
   const contentStore =
     options.contentStore ??
@@ -403,7 +397,14 @@ export function createApp(config: RuntimeConfig = loadRuntimeConfig(), options: 
       : playerDirectory(config);
   let storyGame: import("./story/game.js").StoryGame | undefined;
   const attempts = new Map<string, { n: number; until: number }>();
+  let audit: AuditLog | undefined;
+  const getAudit = () => audit ??= new AuditLog(config.analyticsRootDir);
   const server = createServer(async (request, response) => {
+    const received = now();
+    let record: number | undefined;
+    function withCalls<T>(task: () => Promise<T>) {
+      return record === undefined ? task() : auditScope.run({log:getAudit(),id:record},task);
+    }
     const corsHeaders = buildCorsHeaders(request, config.allowedOrigin);
 
     try {
@@ -413,6 +414,18 @@ export function createApp(config: RuntimeConfig = loadRuntimeConfig(), options: 
       );
       const rawPath = (request.url ?? "/").split(/[?#]/)[0];
 
+      const kind = url.pathname === "/api/story" ? "story" :
+        url.pathname === "/api/chat" ? "chat" : url.pathname === "/api/internal/qq-chatbot/talk" ? "qq" :
+        url.pathname === "/api/account/login" ? "login" : undefined;
+      if (kind && request.method !== "OPTIONS") {
+        const label = {story:"文游",chat:"NPC 对话",qq:"QQ 对话",login:"账号登录"}[kind];
+        const log = getAudit();
+        const id = record = log.start(kind,label,kind==="story" && request.method==="GET" ? "读取剧本架" : label,received.toISOString(),auditIp(request));
+        response.once("close",()=>{
+          try { log.end(id,response.writableFinished ? response.statusCode : 499); }
+          catch { console.error("无法更新审计记录的完成状态",id); }
+        });
+      }
       if (
         sessionKey(request) ||
         url.pathname.startsWith("/api/account") ||
@@ -421,6 +434,17 @@ export function createApp(config: RuntimeConfig = loadRuntimeConfig(), options: 
           existsSync(join(config.workbenchRootDir, "accounts/accounts.sqlite")))
       )
         await accountStore();
+      if (record !== undefined && kind !== "qq" && kind !== "login") {
+        const actor = kind === "story" ? accounts?.current(sessionKey(request) || "") : authenticate(request, config);
+        if (actor) getAudit().identify(record,String(actor.playerId));
+      }
+      if (url.pathname === "/api/admin/audit" && request.method === "GET") {
+        const admin = (await accountStore()).current(sessionKey(request) || "");
+        if (!admin) reject(401,"请先登录");
+        if (admin.role !== "admin") reject(403,"需要管理员");
+        writeJson(response,200,getAudit().page(url.searchParams),corsHeaders);
+        return;
+      }
       if (
         (sessionKey(request) &&
           !["GET", "HEAD", "OPTIONS"].includes(request.method || "")) ||
@@ -446,10 +470,20 @@ export function createApp(config: RuntimeConfig = loadRuntimeConfig(), options: 
           return String(user.playerId);
         };
         const owner = identity();
-        storyGame ??= new (await import("./story/game.js")).StoryGame(db.db, storyProviders(provider, config.ai.model));
+        if (!storyGame) {
+          const authors = storyProviders(provider, config.ai.model);
+          for (const author of authors) if (author.client && author.id !== "deepseek") {
+            author.client = auditedProvider(author.client,author.id,author.model);
+          }
+          storyGame = new (await import("./story/game.js")).StoryGame(db.db, authors);
+        }
         response.setHeader("Cache-Control", "private, no-store");
         let games;
-        if (request.method === "GET") games = storyGame.catalog(owner);
+        if (request.method === "GET") {
+          const script = stories.find(item=>item.id===url.searchParams.get("story"));
+          if (script) getAudit().attachStory(record!,owner,script.id,script.title,"打开剧本");
+          games = storyGame.catalog(owner);
+        }
         else if (request.method === "POST") {
           const checkSession = () => {
             if (identity() !== request.headers["x-story-account"]) reject(403, "登录账号已改变，请刷新");
@@ -460,7 +494,11 @@ export function createApp(config: RuntimeConfig = loadRuntimeConfig(), options: 
           try { body = JSON.parse(Buffer.from(bytes).toString("utf8")); }
           catch { reject(400, "行动格式错误"); }
           if (!body || typeof body !== "object" || Array.isArray(body)) reject(400, "行动格式错误");
-          games = await storyGame.play(owner, body, checkSession);
+          const script = stories.find(item=>item.id===body.story);
+          if (script) getAudit().attachStory(record!,owner,script.id,script.title,
+            body.restart===true ? "重新开局" : body.finish===true ? "主动结局" : "提交行动");
+          games = await withCalls(() => storyGame!.play(owner, body, checkSession));
+          if (script && body.restart===true) getAudit().newRun(owner,script.id);
         } else reject(405, "不支持的操作");
         writeJson(response, 200, {owner,games,providers:storyGame.options()}, corsHeaders);
         return;
@@ -540,13 +578,15 @@ export function createApp(config: RuntimeConfig = loadRuntimeConfig(), options: 
         if (action === "/login" && method === "POST") {
           const input = await json();
           const nowMs = Date.now();
-          const ip = clientIp(request) || "local";
+          const ip = auditIp(request) || "local";
           for (const [addr, limit] of attempts)
             if (limit.until <= nowMs) attempts.delete(addr);
           const limit = attempts.get(ip) || { n: 0, until: nowMs + 60000 };
           if (++limit.n > 30) reject(429, "请稍后重试");
           attempts.set(ip, limit);
-          cookie(await db.login(input.id, input.password), 604800);
+          const key = await db.login(input.id, input.password);
+          if (record !== undefined) getAudit().identify(record,String(db.current(key)!.playerId));
+          cookie(key, 604800);
         } else if (action === "/setup" && method === "POST") {
           const keeper = legacySession(request, config);
           if (!keeper?.isKeeper) reject(403, "需要原 KP 凭据");
@@ -827,13 +867,14 @@ export function createApp(config: RuntimeConfig = loadRuntimeConfig(), options: 
         const playerId = resolveQqPlayerId(config.qqChatbot, body.qqUserId);
         if (accounts?.isDeleted(playerId)) reject(403, "账号已删除");
         const session = playerSessionFromId(config, playerId);
+        if (record !== undefined) getAudit().identify(record,playerId);
         const profile = await resolveNpcProfileByName(config.npcRootDir, body.npc);
         if (!canAccessNpc(session, profile.supportedPlayerIds)) {
           writeJson(response, 403, { error: "forbidden" }, corsHeaders);
           return;
         }
         let portraitFile: string | undefined;
-        const result = await queue.run(queueKey(profile.id, playerId), () =>
+        const result = await withCalls(()=>queue.run(queueKey(profile.id, playerId), () =>
           runNpcChat(profile.id, playerId, body.message, undefined, {
             systemSuffix: qqChatbotPortraitSystemSuffix(profile.portraitFiles),
             transformAssistantContent: (content) => {
@@ -842,7 +883,7 @@ export function createApp(config: RuntimeConfig = loadRuntimeConfig(), options: 
               return parsed.content;
             }
           })
-        );
+        ));
         writeJson(
           response,
           200,
@@ -996,16 +1037,18 @@ export function createApp(config: RuntimeConfig = loadRuntimeConfig(), options: 
       }
 
       if (request.method === "POST" && url.pathname === "/api/analytics/events") {
-        const receivedAt = now();
+        const receivedAt = received;
         const session = authenticate(request, config);
         const event = validateAnalyticsEventBody(await readJsonBody(request), receivedAt);
-        await appendAnalyticsEvent(config.analyticsRootDir, event, {
+        const log = getAudit();
+        const stored = await appendAnalyticsEvent(config.analyticsRootDir, event, {
           session,
           now: receivedAt,
-          ip: clientIp(request),
+          ip: auditIp(request) ?? undefined,
           userAgent: firstHeaderValue(request.headers["user-agent"]),
           maxEvents: config.analyticsMaxEvents
         });
+        log.analytics(stored);
         writeJson(response, 202, { ok: true }, corsHeaders);
         return;
       }
@@ -1139,9 +1182,9 @@ export function createApp(config: RuntimeConfig = loadRuntimeConfig(), options: 
         if (!sessionKey(request)) requirePlayerSession(session);
         const chatRequest = validateChatRequest(await readJsonBody(request));
         await requireNpcAccess(config, session, chatRequest.npcId!);
-        const result = await queue.run(queueKey(chatRequest.npcId!, session.playerId), () =>
+        const result = await withCalls(()=>queue.run(queueKey(chatRequest.npcId!, session.playerId), () =>
           runNpcChat(chatRequest.npcId!, session.playerId, chatRequest.message, chatRequest.temperature)
-        );
+        ));
         writeJson(response, 200, result, corsHeaders);
         return;
       }
@@ -1185,6 +1228,7 @@ export function createApp(config: RuntimeConfig = loadRuntimeConfig(), options: 
   });
   // HTTP 服务关闭时释放知识库的目录连接，测试也可以关闭后重新打开原数据目录。
   server.once("close", () => {
+    audit?.db.close();
     void opening?.then(store => store.db.close()).catch(() => {});
     void music?.then(store => store.close()).catch(() => {});
     void knowledge?.then((store) => { store.close(); }).catch(() => {});

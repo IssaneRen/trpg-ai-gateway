@@ -148,7 +148,7 @@ export async function appendAnalyticsEvent(
     eventId: `evt_${randomUUID()}`,
     eventName: input.eventName,
     eventTime,
-    receivedAt: eventTime,
+    receivedAt: options.now.toISOString(),
     anonymousId: input.anonymousId,
     sessionId: input.sessionId,
     pagePath: input.pagePath,
