@@ -36,8 +36,12 @@ export class StoryGame {
           " 已发生的开场：" + story.opening + "。全篇六回合，根据玩家行动推进，保持人物和物品连续，行动必须有可见后果。第二人称，约120至220字，不要代替玩家做下一步决定。"+
           "输出 JSON 对象，text 是本回合正文，choices 是短行动字符串数组。"+
           (last ? "本回为终章，给出具体结局，choices 为空数组。" : "给出三个可执行的短行动。")}];
-        for (const turn of story.turns) messages.push({role:"user",content:turn.action},{role:"assistant",content:turn.text});
-        messages.push({role:"user",content:action});
+        messages.push({role:"user",content:JSON.stringify({
+          回合: story.turns.length + 1,
+          已发生: story.turns.map(({action,text}) => ({行动:action,后果:text})),
+          本回合行动: action,
+          返回格式: {text:"续写本回合正文",choices:last ? [] : ["行动一","行动二","行动三"]}
+        })});
         let content: string;
         try { content = (await this.provider.chat({messages, signal: AbortSignal.timeout(55000), privateContent: true, jsonResponse: true})).content.trim(); }
         catch { reject(502,"作者暂时断线了，请重试本回合。"); }
