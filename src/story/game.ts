@@ -171,10 +171,13 @@ export class StoryGame {
         }
         const round=story.turns.length+1;
         const setting=stories.find(item=>item.id===story.id)!;
-        const history=story.turns.map(({action,text})=>({行动:action,后果:text}));
-        const context={状态名称:story.labels,当前状态:story.values,开场:setting.opening,历史:history,回合:round,本回合行动:action.trim()};
-        const system="你是中文互动小说作者。用第二人称写120至220字，有具体行动和后果。剧本《"+setting.title+"》。"+setting.direction+
-          " 旧存档可能写过结局，把它作为上一章，承接其后果继续。按本剧各维度的含义写出状态造成的取舍。数值本身不触发雷点。普通回合不要擅自完结。以JSON对象回复，第一个字段为text，先写正文。\n"+fictionSkill+"\n";
+        const offered=story.turns.at(-1)?.choices ?? setting.choices;
+        const history=story.turns.map(({action,text})=>({玩家实际行动:action,当时的正文:text}));
+        const context={玩家身份:setting.role,处境:setting.premise,开场:setting.opening,历史:history,
+          状态名称:story.labels,当前状态:story.values,回合:round,本回合行动:action.trim(),
+          行动来源:finish ? "主动收尾" : offered.includes(action.trim()) ? "选择菜单中的这一个行动" : "玩家亲自写的行动与意图"};
+        const system="你是中文互动小说作者，用第二人称写眼前的戏。日常的一问一答可以只写几句，复杂行动可以多写一段。剧本《"+setting.title+"》。"+setting.direction+
+          " 旧存档已写过结局时，承接其后果继续。以本回合行动决定叙事速度和关注点；自由输入里和既定事实相容的人物配合、时间推进、场景转换要在本轮有实际结果。按本剧各维度的含义写出状态造成的取舍。数值本身不触发雷点。普通回合不要擅自完结。以JSON对象回复，第一个字段为text，先写正文。\n"+fictionSkill+"\n";
         let ending=finish ? "玩家主动收尾" : "";
         let rating:Rating;
         let score=story.score, text="", choices:string[]=[];

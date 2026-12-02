@@ -357,3 +357,16 @@ test("每本的维度 JSON 同步进入判分、续局、重写及历史快照",
   await s.play({restart:true});
   expect(s.story().values.credit).toBe(85);
 });
+
+test("续写和重写区分自选与自写行动，未选选项不进入人物经历",async()=>{
+  const s=setup();
+  await s.play({action:"继续点菜，等小满自己问"});
+  expect(JSON.parse(s.chat.mock.lastCall![0].messages[1].content).行动来源).toBe("选择菜单中的这一个行动");
+  const action="我给阿岑使个眼色，去楼下取车。";
+  await s.play({action});
+  const context=JSON.parse(s.chat.mock.lastCall![0].messages[1].content);
+  expect(context).toMatchObject({本回合行动:action,行动来源:"玩家亲自写的行动与意图",历史:[{玩家实际行动:"继续点菜，等小满自己问",当时的正文:"交接完成。"}]});
+  expect(JSON.stringify(context.历史)).not.toContain("问阿岑今天为什么来");
+  await s.play({regenerate:2,runId:s.story().runId});
+  expect(JSON.parse(s.chat.mock.lastCall![0].messages[1].content)).toEqual(context);
+});
