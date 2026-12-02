@@ -1,6 +1,9 @@
 import type { AiProvider } from "../types.js";
 
-type ModelOption = { id: string; label: string; model: string; client?: AiProvider };
+import { cursorClient } from "./cursor.js";
+import { createOpenAiCompatibleProvider, type OpenAiCompatibleProviderConfig } from "../ai/openai-compatible.js";
+
+export type ModelOption = { id: string; label: string; model: string; client?: AiProvider };
 
 // Both optional providers support the Responses API. The browser only sees the public catalog.
 function responsesClient(url: string, model: string, key: string): AiProvider {
@@ -26,11 +29,20 @@ function responsesClient(url: string, model: string, key: string): AiProvider {
   }};
 }
 
-export function storyProviders(deepseek: AiProvider, model: string, env = process.env): ModelOption[] {
+export function storyProviders(deepseek: AiProvider, model: string, env = process.env, dsConfig?: OpenAiCompatibleProviderConfig): ModelOption[] {
   const optional = (id:string, label:string, model:string, url:string, key?:string): ModelOption =>
     ({id,label,model,client:key?.trim() ? responsesClient(url,model,key.trim()) : undefined});
+  const cursorModels = [...new Set((env.STORY_CURSOR_MODELS || "").split(",").map(id=>id.trim()).filter(Boolean))];
+  const cursorKey = env.CURSOR_API_KEY?.trim();
+  const backup = env.STORY_DEEPSEEK_BACKUP_MODEL?.trim();
   return [
     {id:"deepseek",label:"DeepSeek",model,client:deepseek},
+    ...(dsConfig && backup && backup!==model ? [{
+      id:"deepseek-backup",label:"DeepSeek · "+backup,model:backup,client:createOpenAiCompatibleProvider({...dsConfig,model:backup})
+    }] : []),
+    ...(cursorModels.length ? cursorModels.map((id,index)=>({
+      id:index ? "cursor/"+id : "cursor",label:"Cursor · "+id,model:id,client:cursorKey ? cursorClient(cursorKey,id) : undefined
+    })) : [{id:"cursor",label:"Cursor",model:""}]),
     optional("grok","Grok",env.STORY_GROK_MODEL || "grok-4.7","https://api.x.ai/v1/responses",env.XAI_API_KEY),
     optional("codex","OpenAI Codex",env.STORY_CODEX_MODEL || "gpt-6.2-sol","https://api.openai.com/v1/responses",env.OPENAI_API_KEY)
   ];

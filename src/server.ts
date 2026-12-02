@@ -473,7 +473,7 @@ export function createApp(config: RuntimeConfig = loadRuntimeConfig(), options: 
         };
         const owner = identity();
         if (!storyGame) {
-          const authors = storyProviders(provider, config.ai.model);
+          const authors = storyProviders(provider, config.ai.model, process.env, config.ai);
           for (const author of authors) if (author.client && author.id !== "deepseek") {
             author.client = auditedProvider(author.client,author.id,author.model);
           }

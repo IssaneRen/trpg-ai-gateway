@@ -3,12 +3,12 @@ import {expect,test,vi} from "vitest";
 import {StoryGame} from "./game.js";
 import {storyProviders} from "./providers.js";
 
-function setup(points=1, trigger="") {
+function setup(points=1, trigger="", env:NodeJS.ProcessEnv={}) {
   const db=new DatabaseSync(":memory:");
   const output={text:"交接完成。",choices:["继续"],progress:points,consequences:points,closure:points,trigger};
-  const chat=vi.fn(async()=>({content:JSON.stringify(output)}));
+  const chat=vi.fn(async(_request:import("../types.js").ProviderChatRequest)=>({content:JSON.stringify(output)}));
   const providers=storyProviders({chat},"ds",{});
-  const game=new StoryGame(db,providers);
+  const game=new StoryGame(db,providers,env);
   const story=()=>game.catalog("a")[0];
   const play=(fields:Record<string,unknown>={})=>game.play("a",{story:story().id,revision:story().revision,action:"继续",...fields},()=>{});
   function seed(n:number) {
@@ -71,7 +71,7 @@ test.each([["grok","api.x.ai"],["codex","api.openai.com"]])("通过 %s Responses
     expect(JSON.parse(String(init?.body))).toMatchObject({store:false,text:{format:{type:"json_schema",strict:true}}});
   } finally {fetchMock.mockRestore();}
 });
-test("并发行动只提交一次；跨提供商失败不会悄悄换模型",async()=>{
+test("并发行动只提交一次；手动选择的模型失败时只为本轮换作者",async()=>{
   const s=setup();
   let finish!: (reply:{content:string})=>void;
   s.chat.mockImplementationOnce(()=>new Promise(resolve=>{finish=resolve}));
@@ -80,7 +80,67 @@ test("并发行动只提交一次；跨提供商失败不会悄悄换模型",asy
   finish({content:JSON.stringify({text:"进站",choices:["继续"],progress:1,consequences:0,closure:0,trigger:""})});
   await first;
   s.providers.find(p=>p.id==="grok")!.client={chat:async()=>{throw Error("不可用")}};
-  await expect(s.play({provider:"grok"})).rejects.toMatchObject({statusCode:502});
-  expect(s.chat).toHaveBeenCalledTimes(1);
+  await s.play({provider:"grok"});
+  expect(s.chat).toHaveBeenCalledTimes(2);
+  expect(s.story().turns).toHaveLength(2);
+  expect(s.story().turns[1].provider).toBe("deepseek");
+  expect(s.story().provider).toBe("grok");
+});
+
+test("不同剧本按各自配置选择可用作者，评分无效时重做同一回合",async()=>{
+  const s=setup(1,"",{STORY_ROUTE_AFFAIR:"cursor,grok,deepseek",STORY_ROUTE_STREAM:"deepseek,grok"});
+  const invalid=vi.fn(async(_request:import("../types.js").ProviderChatRequest)=>({content:JSON.stringify({text:"写错了",progress:7})}));
+  s.providers.find(p=>p.id==="grok")!.client={chat:invalid};
+  expect(s.story().provider).toBe("grok");
+  expect(s.game.catalog("a").find(x=>x.id==="stream")?.provider).toBe("deepseek");
+  await s.play();
+  expect(s.story().score).toEqual({progress:1,consequences:1,closure:1});
   expect(s.story().turns).toHaveLength(1);
+  expect(s.story().provider).toBe("grok");
+  expect(invalid.mock.lastCall?.[0].messages).toEqual(s.chat.mock.lastCall?.[0].messages);
+});
+
+test("主备两次失败保留存档，可手动选择第三个模型",async()=>{
+  const s=setup(1,"",{STORY_ROUTE:"grok,codex,deepseek"});
+  for(const id of ["grok","codex"]) s.providers.find(p=>p.id===id)!.client={chat:async()=>{throw Error("离线")}};
+  await expect(s.play()).rejects.toThrow("手动换个模型");
+  expect(s.chat).not.toHaveBeenCalled();
+  expect(s.story().revision).toBe("");
+  await s.play({provider:"deepseek"});
+  expect(s.story().turns).toHaveLength(1);
+});
+
+test("首选失败后会话已撤销时不会向备用发送剧情",async()=>{
+  const s=setup();
+  s.providers.find(p=>p.id==="grok")!.client={chat:async()=>{throw Error("超时")}};
+  await expect(s.game.play("a",{story:s.story().id,revision:"",action:"继续",provider:"grok"},
+    ()=>{throw Error("已撤销")})).rejects.toThrow("已撤销");
+  expect(s.chat).not.toHaveBeenCalled();
+  expect(s.story().revision).toBe("");
+});
+
+test("Cursor 模型列表去重，可单独选定第二个 Cursor 模型",()=>{
+  const authors=storyProviders({chat:vi.fn()},"ds",{CURSOR_API_KEY:"private-test",STORY_CURSOR_MODELS:"first,second,first"});
+  const game=new StoryGame(new DatabaseSync(":memory:"),authors,{STORY_ROUTE_AFFAIR:"cursor/second,cursor"});
+  expect(game.catalog("a")[0].provider).toBe("cursor/second");
+  expect(game.options().filter(a=>a.id.startsWith("cursor")).map(a=>a.model)).toEqual(["first","second"]);
+  expect(JSON.stringify(game.options())).not.toContain("private-test");
+});
+
+test("已有默认 DS 存档采用新的剧本首选，并保留以前手选的作者",()=>{
+  const s=setup(1,"",{STORY_ROUTE:"grok,deepseek"});
+  s.providers.find(p=>p.id==="grok")!.client={chat:s.chat};
+  for(const [id,provider,expected] of [["affair","deepseek","grok"],["stream","grok","grok"]]){
+    s.db.prepare("INSERT INTO story_games VALUES(?,?,?,?)").run("a",id,"old",JSON.stringify([{action:"旧行动",text:"旧章节",choices:[],provider}]));
+    expect(s.game.catalog("a").find(game=>game.id===id)?.provider).toBe(expected);
+  }
+});
+
+test("主动结局失败时只用 DeepSeek 备用型号，并保存一次",async()=>{
+  const s=setup();
+  s.chat.mockRejectedValueOnce(Error("主模型离线"));
+  s.providers.push({id:"deepseek-backup",label:"Pro",model:"pro",client:{chat:async()=>({content:'{"text":"已经交接。"}'})}});
+  await s.play({finish:true});
+  expect(s.story().turns).toHaveLength(1);
+  expect(s.story().turns[0]).toMatchObject({provider:"deepseek-backup",ending:"玩家主动收尾"});
 });
