@@ -1,5 +1,6 @@
 import type { AiProvider } from "../types.js";
 
+import { effectsSchema } from "./ratings.js";
 import { cursorClient } from "./cursor.js";
 import { createOpenAiCompatibleProvider, type OpenAiCompatibleProviderConfig } from "../ai/openai-compatible.js";
 
@@ -13,8 +14,8 @@ function responsesClient(url: string, model: string, key: string): AiProvider {
       headers: {authorization: "Bearer " + key, "content-type": "application/json"},
       body: JSON.stringify({model, store:false, input:messages, text:{format:{type:"json_schema",
         name:"story_turn", strict:true, schema:{
-          type:"object", additionalProperties:false, required:["text","choices","progress","consequences","closure","trigger"],
-          properties:{text:{type:"string"}, choices:{type:"array",items:{type:"string"}},
+          type:"object", additionalProperties:false, required:["text","choices","progress","consequences","closure","trigger","effects"],
+          properties:{effects:effectsSchema,text:{type:"string"}, choices:{type:"array",items:{type:"string"}},
             progress:{type:"integer"}, consequences:{type:"integer"}, closure:{type:"integer"}, trigger:{type:"string"}}
         }
       }}})

@@ -3,10 +3,11 @@ import type { DatabaseSync } from "node:sqlite";
 import { reject } from "../auth/accounts.js";
 import type { AiProvider, ChatMessage } from "../types.js";
 import type { ModelOption, StoryProviders } from "./providers.js";
+import { applyRating, initialValues, labels, ratingPrompt, standardRules, validRules, type Rating } from "./ratings.js";
 import { stories } from "./stories.js";
 
-type Score = { progress:number; consequences:number; closure:number };
-type Turn = { action:string; text:string; choices:string[]; score?:Score; ending?:string; provider?:string; preference?:string };
+export type Score = { progress:number; consequences:number; closure:number };
+export type Turn = { at?:string; rating?:Rating; action:string; text:string; choices:string[]; score?:Score; ending?:string; provider?:string; preference?:string };
 const initial: Score = {progress:0, consequences:0, closure:0};
 const limit = 50;
 type EnabledModel = ModelOption & {client:AiProvider};
@@ -20,7 +21,7 @@ async function generate(client: AiProvider, messages: ChatMessage[], timeout:num
   return data;
 }
 
-function addPoints(previous:Score, data:Record<string,unknown>):Score {
+export function addPoints(previous:Score, data:Record<string,unknown>):Score {
   function increment(key:keyof Score, cap:number) {
     const value = data[key];
     if (typeof value !== "number" || !Number.isInteger(value) || value < 0 || value > 3)
@@ -30,7 +31,7 @@ function addPoints(previous:Score, data:Record<string,unknown>):Score {
   return {progress:increment("progress",40),consequences:increment("consequences",30),closure:increment("closure",30)};
 }
 
-function chapter(previous:Score, round:number, result:StoryReply) {
+function chapter(previous:Score, round:number, result:StoryReply, previousValues:typeof initialValues, rules:typeof standardRules) {
   const score=addPoints(previous,result);
   const text=result.text.trim();
   const choices=Array.isArray(result.choices) ? result.choices.filter((s:unknown)=>typeof s==="string" && s.trim() && s.length<=360).slice(0,3) : [];
@@ -40,13 +41,28 @@ function chapter(previous:Score, round:number, result:StoryReply) {
   else if(round>=limit) ending="达到第 50 回合";
   else if(round>=30 && score.progress+score.consequences+score.closure>=80) ending="剧情成熟度达到 80 分";
   if(!ending && !choices.length) reject(502,"模型未生成可选行动，请重试。");
-  return {score,text,choices,ending};
+  if(!ending && new Set(choices.map((choice:string)=>choice.trim())).size!==3) reject(502,"需要三个不同的行动选项");
+  return {score,text,choices,ending,rating:applyRating(previousValues,result.effects,false,rules)};
 }
 
 export class StoryGame {
   private busy = new Set<string>();
   constructor(private db:DatabaseSync, private providers:StoryProviders, private env=process.env) {
     db.exec("CREATE TABLE IF NOT EXISTS story_games (owner TEXT, story TEXT, revision TEXT NOT NULL, turns TEXT NOT NULL, PRIMARY KEY(owner,story))");
+    db.exec("CREATE TABLE IF NOT EXISTS story_archives (owner TEXT NOT NULL, story TEXT NOT NULL, revision TEXT PRIMARY KEY, turns TEXT NOT NULL); CREATE INDEX IF NOT EXISTS story_archives_owner ON story_archives(owner)");
+    db.exec("CREATE TABLE IF NOT EXISTS story_rating_rules(story TEXT PRIMARY KEY,stepLimit INTEGER NOT NULL,softAt INTEGER NOT NULL,actor TEXT NOT NULL,updated TEXT NOT NULL)");
+  }
+  rules(story:string) {
+    const row=this.db.prepare("SELECT stepLimit,softAt FROM story_rating_rules WHERE story=?").get(story);
+    return validRules(row?.stepLimit,row?.softAt) ?? standardRules;
+  }
+  setRules(body:Record<string,unknown>,actor:string) {
+    const rules=validRules(body.stepLimit,body.softAt);
+    const story=stories.find(item=>item.id===body.story);
+    if(!story || !rules) reject(400,"请检查剧本、单步上限（1～4）与缓冲起点（65～90）");
+    this.db.prepare("INSERT INTO story_rating_rules VALUES(?,?,?,?,?) ON CONFLICT(story) DO UPDATE SET stepLimit=excluded.stepLimit,softAt=excluded.softAt,actor=excluded.actor,updated=excluded.updated")
+      .run(story.id,rules.stepLimit,rules.softAt,actor,new Date().toISOString());
+    return rules;
   }
   private order(story:string) {
     const key="STORY_ROUTE_"+story.toUpperCase().replaceAll("-","_");
@@ -65,7 +81,7 @@ export class StoryGame {
       const route=this.order(story.id);
       // Before routes existed, DeepSeek was the default for every story.
       const saved=last?.preference ?? (last?.provider==="deepseek" ? "" : last?.provider);
-      return {...story,limit,revision:String(row?.revision ?? ""),turns,score:last?.score ?? initial,
+      return {...story,limit,rules:this.rules(story.id),labels:labels(story.id),values:last?.rating?.values ?? initialValues,revision:String(row?.revision ?? ""),turns,score:last?.score ?? initial,
         ending:last?.ending ?? "",provider:route.find(p=>p.id===saved)?.id ?? route[0].id};
     });
   }
@@ -108,38 +124,45 @@ export class StoryGame {
         const round=story.turns.length+1;
         const setting=stories.find(item=>item.id===story.id)!;
         const history=story.turns.map(({action,text})=>({行动:action,后果:text}));
-        const context={开场:setting.opening,历史:history,回合:round,本回合行动:action.trim()};
+        const context={状态名称:story.labels,当前状态:story.values,开场:setting.opening,历史:history,回合:round,本回合行动:action.trim()};
         const system="你是中文互动小说作者。用第二人称写120至220字，有具体行动和后果。剧本《"+setting.title+"》。"+setting.direction+
-          " 旧存档可能写过结局，把它作为上一章，承接其后果继续。普通回合不要擅自完结。以JSON对象回复。";
+          " 旧存档可能写过结局，把它作为上一章，承接其后果继续。据当前状态写下一步：高信任让合作更容易，高风险让失误更有代价，余力不足需要取舍。数值本身不触发雷点。普通回合不要擅自完结。以JSON对象回复。";
         let ending=finish ? "玩家主动收尾" : "";
+        let rating:Rating;
         let score=story.score, text="", choices:string[]=[];
         let author=selected.id;
         if(!finish) {
           const backup=route.find(option=>option.model!==selected.model);
           const failure=route.length>1 ? "续写失败，进度已保留。请在「续写作者」中手动换个模型再试。" : "续写失败，当前仅启用一个模型，进度已保留，请稍后再试。";
-          const reply=await write(selected,backup,[{role:"system",content:system+
+          const reply=await write(selected,backup,[{role:"system",content:system+ratingPrompt+
             " text写剧情，choices给三个短行动。progress、consequences、closure是本轮带来的目标推进、选择产生的后果、已回收线索或承诺，每项为0至3整数（无0，轻微1，显著2，决定性3）。"+
             " trigger平时返回空字符串。唯一雷点："+setting.redLine+" 只有本轮已经发生且全部条件满足才用一句话写明事实；设想、玩笑、否定、普通挫折均不触发。不可自行编造雷点来结束。"},
-            {role:"user",content:JSON.stringify(context)}],result=>chapter(score,round,result),failure);
-          ({score,text,choices,ending}=reply.value);
+            {role:"user",content:JSON.stringify(context)}],result=>chapter(score,round,result,story.values,story.rules),failure);
+          ({score,text,choices,ending,rating}=reply.value);
           author=reply.author;
         }
         if(ending) {
           checkSession();
           const finale=await write(ds,route.find(option=>option.id==="deepseek-backup"),[{role:"system",content:system+
-            " 现在写终章。承接本轮后果，具体交代人物、目标和未了事项。只返回含text的JSON对象，不再给选项。"},
-            {role:"user",content:JSON.stringify({...context,本轮后果:text,收尾原因:ending,评分:score})}],result=>result.text.trim(),"DeepSeek 暂时无法写结局，进度已保留，请稍后重试。");
-          text=finale.value;
+            " 现在写终章。承接本轮后果，具体交代人物、目标和未了事项。返回含text和effects的JSON对象，不再给选项。按最终呈现的全回合剧情相对回合开始时的状态评分。"+ratingPrompt},
+            {role:"user",content:JSON.stringify({...context,本轮后果:text,收尾原因:ending,评分:score})}],result=>({text:result.text.trim(),rating:applyRating(story.values,result.effects,false,story.rules)}),"DeepSeek 暂时无法写结局，进度已保留，请稍后重试。");
+          ({text,rating}=finale.value);
           author=finale.author;
           choices=[];
         }
-        story.turns.push({action:action.trim(),text,choices,score,ending,provider:author,preference:selected.id===route[0].id ? "" : selected.id});
+        story.turns.push({rating:rating!,at:new Date().toISOString(),action:action.trim(),text,choices,score,ending,provider:author,preference:selected.id===route[0].id ? "" : selected.id});
       }
       checkSession();
       const revision=randomUUID();
-      const update=this.db.prepare("INSERT INTO story_games VALUES (?,?,?,?) ON CONFLICT(owner,story) DO UPDATE SET revision=excluded.revision, turns=excluded.turns WHERE revision=?")
-        .run(owner,story.id,revision,JSON.stringify(story.turns),story.revision);
-      if(!update.changes) reject(409,"进度已改变，请刷新。");
+      this.db.exec("BEGIN IMMEDIATE");
+      try {
+        if(body.restart===true) this.db.prepare("INSERT INTO story_archives SELECT owner,story,revision,turns FROM story_games WHERE owner=? AND story=? AND revision=?")
+          .run(owner,story.id,story.revision);
+        const update=this.db.prepare("INSERT INTO story_games VALUES (?,?,?,?) ON CONFLICT(owner,story) DO UPDATE SET revision=excluded.revision, turns=excluded.turns WHERE revision=?")
+          .run(owner,story.id,revision,JSON.stringify(story.turns),story.revision);
+        if(!update.changes) reject(409,"进度已改变，请刷新。");
+        this.db.exec("COMMIT");
+      } catch(error) {this.db.exec("ROLLBACK");throw error;}
       return this.catalog(owner);
     } finally { this.busy.delete(owner); }
   }

@@ -1,11 +1,14 @@
 import {DatabaseSync} from "node:sqlite";
 import {expect,test,vi} from "vitest";
+import {applyRating,initialValues} from "./ratings.js";
+import {storyRecords} from "./records.js";
 import {StoryGame} from "./game.js";
 import {storyProviders} from "./providers.js";
 
+const effects={bond:2,risk:-1,resource:-2,reason:"主动向搭档交代情况换来信任，核对事项用掉时间并降低了风险。"};
 function setup(points=1, trigger="", env:NodeJS.ProcessEnv={}) {
   const db=new DatabaseSync(":memory:");
-  const output={text:"交接完成。",choices:["继续"],progress:points,consequences:points,closure:points,trigger};
+  const output={text:"交接完成。",effects,choices:["继续","观察","询问"],progress:points,consequences:points,closure:points,trigger};
   const chat=vi.fn(async(_request:import("../types.js").ProviderChatRequest)=>({content:JSON.stringify(output)}));
   const providers=storyProviders({chat},"ds",{});
   const game=new StoryGame(db,providers,env);
@@ -40,7 +43,7 @@ test.each([[3,30],[0,50]])("每项增量 %i 时正常结局出现在第 %i 回�
 });
 test("雷点触发可提前结束，切换模型后仍由 DS 写结局",async()=>{
   const s=setup();
-  const grok=vi.fn(async()=>({content:JSON.stringify({text:"已完成交接",choices:[],trigger:"双方终止联系并交接完毕",progress:2,consequences:3,closure:3})}));
+  const grok=vi.fn(async()=>({content:JSON.stringify({text:"已完成交接",effects,choices:[],trigger:"双方终止联系并交接完毕",progress:2,consequences:3,closure:3})}));
   s.providers.find(p=>p.id==="grok")!.client={chat:grok};
   await s.play({provider:"grok"});
   expect(grok).toHaveBeenCalledTimes(1);expect(s.chat).toHaveBeenCalledTimes(1);
@@ -55,7 +58,7 @@ test("拒绝未配置的提供商和旧版本；撤销会话时不写档",async(
 });
 test("结局生成失败不消耗本回合",async()=>{
   const s=setup(2,"终止联系");
-  s.chat.mockResolvedValueOnce({content:JSON.stringify({text:"结束联系",choices:[],trigger:"结束联系",progress:1,consequences:3,closure:3})}).mockRejectedValueOnce(Error("offline"));
+  s.chat.mockResolvedValueOnce({content:JSON.stringify({text:"结束联系",effects,choices:[],trigger:"结束联系",progress:1,consequences:3,closure:3})}).mockRejectedValueOnce(Error("offline"));
   await expect(s.play()).rejects.toMatchObject({statusCode:502});
   expect(s.story().revision).toBe("");
 });
@@ -77,7 +80,7 @@ test("并发行动只提交一次；手动选择的模型失败时只为本轮�
   s.chat.mockImplementationOnce(()=>new Promise(resolve=>{finish=resolve}));
   const first=s.play();
   await expect(s.play()).rejects.toMatchObject({statusCode:409});
-  finish({content:JSON.stringify({text:"进站",choices:["继续"],progress:1,consequences:0,closure:0,trigger:""})});
+  finish({content:JSON.stringify({text:"进站",effects,choices:["继续","观察","询问"],progress:1,consequences:0,closure:0,trigger:""})});
   await first;
   s.providers.find(p=>p.id==="grok")!.client={chat:async()=>{throw Error("不可用")}};
   await s.play({provider:"grok"});
@@ -139,8 +142,39 @@ test("已有默认 DS 存档采用新的剧本首选，并保留以前手选的�
 test("主动结局失败时只用 DeepSeek 备用型号，并保存一次",async()=>{
   const s=setup();
   s.chat.mockRejectedValueOnce(Error("主模型离线"));
-  s.providers.push({id:"deepseek-backup",label:"Pro",model:"pro",client:{chat:async()=>({content:'{"text":"已经交接。"}'})}});
+  s.providers.push({id:"deepseek-backup",label:"Pro",model:"pro",client:{chat:async()=>({content:JSON.stringify({text:"已经交接。",effects})})}});
   await s.play({finish:true});
   expect(s.story().turns).toHaveLength(1);
   expect(s.story().turns[0]).toMatchObject({provider:"deepseek-backup",ending:"玩家主动收尾"});
+});
+
+test("逐回合保留正负变化、原因和继承状态；管理规则只影响后续回合",async()=>{
+  const s=setup();
+  await s.play({action:"我先核对账目"});
+  let last=s.story().turns.at(-1)!;
+  expect(last.rating?.values).toEqual({bond:52,risk:24,resource:58});
+  expect(last.rating?.delta).toEqual({bond:2,risk:-1,resource:-2});
+  s.game.setRules({story:"affair",stepLimit:1,softAt:75},"kp");
+  await s.play();
+  expect(s.story().values).toEqual({bond:53,risk:23,resource:57});
+  expect(s.story().turns[0].rating).toEqual(last.rating);
+  expect(JSON.parse(s.chat.mock.lastCall![0].messages[1].content).当前状态).toEqual(last.rating!.values);
+  expect(()=>s.game.setRules({story:"affair",stepLimit:9,softAt:80},"kp")).toThrow();
+  const extremes=applyRating({bond:99,risk:18,resource:50},{...effects,bond:4,risk:-3});
+  expect(extremes.values).toEqual({bond:100,risk:16,resource:48});
+  expect(()=>applyRating(initialValues,{...effects,bond:6})).toThrow();
+});
+
+test("重开保留已结束的局；玩家列表与详情都由登录账号限定，管理员可以跨账号",async()=>{
+  const s=setup();await s.play();await s.play({finish:true});
+  const revision=s.story().revision;
+  await s.play({restart:true});
+  await s.play();
+  const list=(id:string,params='')=>storyRecords(s.db,id,false,new URLSearchParams(params));
+  expect(list("a")).toMatchObject({rows:[expect.anything(),expect.anything()]});
+  expect(list("b","owner=a")).toMatchObject({rows:[]});
+  expect(()=>list("b","scope=all")).toThrow();
+  expect(()=>list("b","revision="+revision+"&owner=a")).toThrow();
+  expect(list("a","revision="+revision)).toMatchObject({archived:true,turns:[expect.anything(),expect.anything()]});
+  expect(storyRecords(s.db,"kp",true,new URLSearchParams("scope=all&revision="+revision))).toMatchObject({owner:"a"});
 });
