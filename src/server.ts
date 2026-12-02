@@ -512,6 +512,7 @@ export function createApp(config: RuntimeConfig = loadRuntimeConfig(), options: 
           if(run && !script) reject(400,"请选择这局游戏所属的剧本");
           games = storyGame.catalog(owner,script?.id,run);
           const opened=script && games.find(game=>game.id===script.id);
+          if(opened && !opened.ending)storyGame.prepareAuthor(opened.provider);
           if(opened?.runId) getAudit().attachStory(record!,owner,opened.id,opened.title,"打开剧本",opened.runId);
         }
         else if (request.method === "POST") {
@@ -544,8 +545,10 @@ export function createApp(config: RuntimeConfig = loadRuntimeConfig(), options: 
             if(script) getAudit().attachStory(record!,owner,script.id,script.title,
               body.restart===true ? "新开一局" : body.finish===true ? "主动结局" : "提交行动",runId);
           },stream ? send : undefined,stream ? disconnect.signal : undefined));
+          const next=games.find(game=>game.id===body.story);
+          if(next && !next.ending)storyGame.prepareAuthor(next.provider);
           if(stream) {
-            send({type:"done",owner,game:games.find(g=>g.id===body.story),providers:storyGame.options()});
+            send({type:"done",owner,game:next,providers:storyGame.options()});
             response.end();return;
           }
         } else reject(405, "不支持的操作");

@@ -85,6 +85,9 @@ export class StoryGame {
     const ordered=[...new Set([...ids,...this.providers.map(p=>p.id)])];
     return ordered.map(id=>this.providers.find(p=>p.id===id)).filter((p):p is EnabledModel=>!!p?.client);
   }
+  prepareAuthor(id:string) {
+    this.providers.find(p=>p.id===id)?.prepare?.();
+  }
   options() {
     return this.providers.map(({id,label,model,client})=>({id,label,model,enabled:!!client}));
   }

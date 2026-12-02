@@ -5,7 +5,7 @@ import { effectsSchema } from "./ratings.js";
 import { cursorClient } from "./cursor.js";
 import { createOpenAiCompatibleProvider, type OpenAiCompatibleProviderConfig } from "../ai/openai-compatible.js";
 
-export type ModelOption = { id: string; label: string; model: string; client?: AiProvider };
+export type ModelOption = { id: string; label: string; model: string; client?: AiProvider; prepare?:()=>void };
 
 // Both optional providers support the Responses API. The browser only sees the public catalog.
 function responsesClient(url: string, model: string, key: string): AiProvider {
@@ -43,9 +43,12 @@ export function storyProviders(deepseek: AiProvider, model: string, env = proces
     ...(dsConfig && backup && backup!==model ? [{
       id:"deepseek-backup",label:"DeepSeek · "+backup,model:backup,client:createOpenAiCompatibleProvider({...dsConfig,model:backup})
     }] : []),
-    ...(cursorModels.length ? cursorModels.map((id,index)=>({
-      id:index ? "cursor/"+id : "cursor",label:"Cursor · "+id,model:id,client:cursorKey ? cursorClient(cursorKey,id) : undefined
-    })) : [{id:"cursor",label:"Cursor",model:""}]),
+    ...(cursorModels.length ? cursorModels.map((id,index)=>{
+      const client=cursorKey ? cursorClient(cursorKey,id) : undefined;
+      return {
+        id:index ? "cursor/"+id : "cursor",label:"Cursor · "+id,model:id,client,prepare:client?.prepare
+      };
+    }) : [{id:"cursor",label:"Cursor",model:""}]),
     optional("grok","Grok",env.STORY_GROK_MODEL || "grok-4.7","https://api.x.ai/v1/responses",env.XAI_API_KEY),
     optional("codex","OpenAI Codex",env.STORY_CODEX_MODEL || "gpt-6.2-sol","https://api.openai.com/v1/responses",env.OPENAI_API_KEY)
   ];
