@@ -5,7 +5,7 @@ import type { DatabaseSync } from "node:sqlite";
 import { reject } from "../auth/accounts.js";
 import type { AiProvider, ChatMessage } from "../types.js";
 import type { ModelOption, StoryProviders } from "./providers.js";
-import { applyRating, dimensionsFor, validatedDimensions, valuesFor, dimensionLabels, labels, type Values, ratingPrompt, replyEffects, standardRules, validRules, type Rating } from "./ratings.js";
+import { applyRating, ratingFor, valuesFor, dimensionLabels, labels, type Values, ratingPrompt, replyEffects, standardRules, type Rating } from "./ratings.js";
 import {previewText,type StoryPreview} from "./preview.js";
 import { initializeRuns,insertRun } from "./runs.js";
 import { stories } from "./stories.js";
@@ -70,30 +70,6 @@ export class StoryGame {
   constructor(private db:DatabaseSync, private providers:StoryProviders, private env=process.env,
     legacySession?:(owner:string,story:string)=>string|undefined) {
     initializeRuns(db,legacySession);
-    db.exec("CREATE TABLE IF NOT EXISTS story_rating_dimensions(story TEXT PRIMARY KEY,dimensions TEXT NOT NULL)");
-    db.exec("CREATE TABLE IF NOT EXISTS story_rating_rules(story TEXT PRIMARY KEY,stepLimit INTEGER NOT NULL,softAt INTEGER NOT NULL,actor TEXT NOT NULL,updated TEXT NOT NULL)");
-  }
-  rules(story:string) {
-    const row=this.db.prepare("SELECT stepLimit,softAt FROM story_rating_rules WHERE story=?").get(story);
-    return validRules(row?.stepLimit,row?.softAt) ?? standardRules;
-  }
-  setRules(body:Record<string,unknown>,actor:string) {
-    const rules=validRules(body.stepLimit,body.softAt);
-    const story=stories.find(item=>item.id===body.story);
-    if(!story || !rules) reject(400,"请检查剧本、单步上限（1～4）与缓冲起点（65～90）");
-    const dimensions=body.dimensions===undefined ? undefined : validatedDimensions(body.dimensions);
-    this.db.exec("BEGIN IMMEDIATE");
-    try {
-      this.db.prepare("INSERT INTO story_rating_rules VALUES(?,?,?,?,?) ON CONFLICT(story) DO UPDATE SET stepLimit=excluded.stepLimit,softAt=excluded.softAt,actor=excluded.actor,updated=excluded.updated")
-        .run(story.id,rules.stepLimit,rules.softAt,actor,new Date().toISOString());
-      if(dimensions) this.db.prepare("INSERT INTO story_rating_dimensions VALUES(?,?) ON CONFLICT(story) DO UPDATE SET dimensions=excluded.dimensions")
-        .run(story.id,JSON.stringify(dimensions));
-      this.db.exec("COMMIT");
-    } catch(error){this.db.exec("ROLLBACK");throw error;}
-    return this.settings(story.id);
-  }
-  settings(story:string) {
-    return {...this.rules(story),dimensions:dimensionsFor(this.db,story)};
   }
   private order(story:string) {
     const key="STORY_ROUTE_"+story.toUpperCase().replaceAll("-","_");
@@ -118,11 +94,11 @@ export class StoryGame {
       if(selected && !row) reject(404,"这局游戏不存在或不属于当前账号");
       const turns:Turn[]=JSON.parse(String(row?.turns ?? "[]"));
       const last=turns.at(-1);
-      const dimensions=dimensionsFor(this.db,story.id);
+      const {dimensions,rules}=ratingFor(story.id);
       const route=this.order(story.id);
       // Before routes existed, DeepSeek was the default for every story.
       const saved=last?.preference ?? (last?.provider==="deepseek" ? "" : last?.provider);
-      return {...story,runId:row ? String(row.runId) : null,number:Number(row?.number ?? 0),runCount:count,limit,rules:this.rules(story.id),legacyLabels:labels(story.id),labels:dimensionLabels(dimensions),values:valuesFor(dimensions,last?.rating?.values),revision:String(row?.revision ?? ""),turns,score:last?.score ?? initial,
+      return {...story,runId:row ? String(row.runId) : null,number:Number(row?.number ?? 0),runCount:count,limit,rules,legacyLabels:labels(story.id),labels:dimensionLabels(dimensions),values:valuesFor(dimensions,last?.rating?.values),revision:String(row?.revision ?? ""),turns,score:last?.score ?? initial,
         ending:last?.ending ?? "",provider:route.find(p=>p.id===saved)?.id ?? route[0].id};
     });
   }
@@ -131,7 +107,7 @@ export class StoryGame {
     if(body.runId!=null && (typeof body.runId!=="string" || !body.runId)) reject(400,"游戏编号无效");
     const story=this.catalog(owner,String(body.story),body.runId as string|undefined).find(item=>item.id===body.story);
     if(!story) reject(404,"剧本不存在");
-    const dimensions=dimensionsFor(this.db,story.id);
+    const {dimensions}=ratingFor(story.id);
     const rubric=ratingPrompt(dimensions);
     const keys=dimensions.map(d=>d.key);
     const fresh=body.restart===true;

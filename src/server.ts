@@ -466,7 +466,7 @@ export function createApp(config: RuntimeConfig = loadRuntimeConfig(), options: 
         if (request.headers["sec-fetch-site"] === "cross-site")
           reject(403, "来源未授权");
       }
-      if (["/api/story","/api/story/records","/api/story/rules"].includes(url.pathname) && request.method !== "OPTIONS") {
+      if (["/api/story","/api/story/records"].includes(url.pathname) && request.method !== "OPTIONS") {
         const db = await accountStore();
         const identity = () => {
           const user = db.current(sessionKey(request) || "");
@@ -482,21 +482,6 @@ export function createApp(config: RuntimeConfig = loadRuntimeConfig(), options: 
           storyGame = new (await import("./story/game.js")).StoryGame(db.db, authors, process.env,(account,story)=>getAudit().existingStorySession(account,story));
         }
         response.setHeader("Cache-Control", "private, no-store");
-        if(url.pathname==="/api/story/rules") {
-          const actor=db.current(sessionKey(request) || "");
-          if(actor?.role!=="admin") reject(403,"需要管理员权限");
-          if(request.method==="GET") writeJson(response,200,stories.map(s=>({id:s.id,title:s.title,...storyGame!.settings(s.id)})),corsHeaders);
-          else if(request.method==="POST") {
-            if(request.headers["x-story-settings"]!=="1") reject(403,"请从评分管理提交");
-            let data;
-            const bytes=await readBoundedBody(request,64*1024);
-            try {data=JSON.parse(Buffer.from(bytes).toString("utf8"));} catch {reject(400,"配置格式错误");}
-            if(!data || typeof data!=="object") reject(400,"配置格式错误");
-            if(db.current(sessionKey(request) || "")?.role!=="admin") reject(403,"需要管理员权限");
-            writeJson(response,200,storyGame.setRules(data,owner),corsHeaders);
-          } else reject(405,"不支持的操作");
-          return;
-        }
         if(url.pathname==="/api/story/records") {
           if(request.method!=="GET") reject(405,"只支持查看记录");
           const {storyRecords}=await import("./story/records.js");

@@ -3,7 +3,7 @@ import { DatabaseSync } from "node:sqlite";
 import { randomUUID } from "node:crypto";
 import { createOpenAiCompatibleProvider } from "../dist/ai/openai-compatible.js";
 import { addPoints } from "../dist/story/game.js";
-import { dimensionLabels, dimensionsFor, valuesFor, validRules, applyRating, replyEffects, ratingPrompt } from "../dist/story/ratings.js";
+import { dimensionLabels, ratingFor, valuesFor, applyRating, replyEffects, ratingPrompt } from "../dist/story/ratings.js";
 import { stories } from "../dist/story/stories.js";
 import { existsSync } from "node:fs";
 
@@ -16,15 +16,11 @@ if(!apiKey) throw Error("未配置网关密钥");
 const client=createOpenAiCompatibleProvider({apiKey,model:process.env.AI_MODEL,baseUrl:process.env.AI_BASE_URL});
 let updated=0;
 try {
-  db.exec("CREATE TABLE IF NOT EXISTS story_rating_dimensions(story TEXT PRIMARY KEY,dimensions TEXT NOT NULL)");
-  const hasRules=db.prepare("SELECT 1 FROM sqlite_master WHERE name='story_rating_rules'").get();
   for(const table of (db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='story_runs'").get() ? ["story_runs"] : ["story_games","story_archives"])) {
     if(!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(table)) continue;
     for(const row of db.prepare("SELECT * FROM "+table+" WHERE EXISTS (SELECT 1 FROM json_each(turns) WHERE json_type(value,'$.rating') IS NULL)").all()) {
       const turns=JSON.parse(row.turns), story=stories.find(s=>s.id===row.story);
-      const dimensions=dimensionsFor(db,row.story);
-      const rowRules=hasRules && db.prepare("SELECT stepLimit,softAt FROM story_rating_rules WHERE story=?").get(row.story);
-      const rules=validRules(rowRules?.stepLimit,rowRules?.softAt);
+      const {dimensions,rules}=ratingFor(story.id);
       let values=valuesFor(dimensions),score={progress:0,consequences:0,closure:0},count=0;
       for(const [i,turn] of turns.entries()) {
         if(!turn.rating) {

@@ -1,13 +1,18 @@
 import {stories} from "./stories.js";
-import type {DatabaseSync} from "node:sqlite";
 import {reject} from "../auth/accounts.js";
 
 export type Values=Record<string,number>;
 export type Rating={values:Values; delta:Values; labels?:Record<string,string>; reason:string; retrospective:boolean};
 export type Dimension={key:string;label:string;meaning:string;scale:string;initial:number};
-const defaultDimensions:Record<string,Dimension[]>=Object.fromEntries(
-  stories.map(story=>[story.id,validatedDimensions(story.dimensions)])
-);
+const scorecards=Object.fromEntries(stories.map(story=>{
+  const {stepLimit,softAt}=story.ratingRules;
+  const rules=validRules(stepLimit,softAt);
+  if(!rules) throw Error("剧本评分上限或缓冲起点无效："+story.id);
+  return [story.id,{rules,dimensions:validatedDimensions(story.dimensions)}] as const;
+}));
+export function ratingFor(story:string) {
+  return scorecards[story];
+}
 
 // Original labels are retained for turns saved before label snapshots existed.
 const profiles:Record<string,[string,string,string]> = {
@@ -21,15 +26,11 @@ const profiles:Record<string,[string,string,string]> = {
   stall:["熟客好感","经营风险","周转余力"], letter:["岛民信任","失约风险","投递余力"]
 };
 export function labels(story:string):Record<string,string> {
-  if(!profiles[story]) return dimensionLabels(defaultDimensions[story]);
+  if(!profiles[story]) return dimensionLabels(ratingFor(story).dimensions);
   const [bond,risk,resource]=profiles[story];
   return {bond,risk,resource};
 }
 
-export function dimensionsFor(db:DatabaseSync,story:string):Dimension[] {
-  const row=db.prepare("SELECT dimensions FROM story_rating_dimensions WHERE story=?").get(story);
-  return row ? JSON.parse(String(row.dimensions)) : defaultDimensions[story];
-}
 export function validatedDimensions(raw:unknown):Dimension[] {
   if(!Array.isArray(raw) || raw.length<1 || raw.length>8) reject(400,"每个剧本需要 1～8 个评分维度");
   const keys=new Set<string>();

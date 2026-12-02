@@ -1,5 +1,6 @@
 import {DatabaseSync} from "node:sqlite";
 import {expect,test,vi} from "vitest";
+import * as ratings from "./ratings.js";
 import {applyRating,replyEffects} from "./ratings.js";
 import {insertRun} from "./runs.js";
 import {storyRecords} from "./records.js";
@@ -150,18 +151,19 @@ test("主动结局失败时只用 DeepSeek 备用型号，并保存一次",async
   expect(s.story().turns[0]).toMatchObject({provider:"deepseek-backup",ending:"玩家主动收尾"});
 });
 
-test("逐回合保留正负变化、原因和继承状态；管理规则只影响后续回合",async()=>{
+test("逐回合保留正负变化、原因和继承状态；旧数据库中的在线覆盖不再参与评分",async()=>{
   const s=setup();
   await s.play({action:"我先核对账目"});
   let last=s.story().turns.at(-1)!;
   expect(last.rating?.values).toEqual({bond:52,risk:24,resource:58});
   expect(last.rating?.delta).toEqual({bond:2,risk:-1,resource:-2});
-  s.game.setRules({story:"affair",stepLimit:1,softAt:75},"kp");
+  s.db.exec("CREATE TABLE story_rating_rules(story TEXT PRIMARY KEY,stepLimit INTEGER,softAt INTEGER); INSERT INTO story_rating_rules VALUES('affair',1,75)");
+  s.db.exec("CREATE TABLE story_rating_dimensions(story TEXT PRIMARY KEY,dimensions TEXT); INSERT INTO story_rating_dimensions VALUES('affair','[]')");
   await s.play();
-  expect(s.story().values).toEqual({bond:53,risk:23,resource:57});
+  expect(s.story().values).toEqual({bond:54,risk:23,resource:56});
   expect(s.story().turns[0].rating).toEqual(last.rating);
   expect(JSON.parse(s.chat.mock.lastCall![0].messages[1].content).当前状态).toEqual(last.rating!.values);
-  expect(()=>s.game.setRules({story:"affair",stepLimit:9,softAt:80},"kp")).toThrow();
+  expect(ratings.validRules(9,80)).toBeUndefined();
   expect(replyEffects({effects:{bond:2,risk:-1,resource:-2},reason:effects.reason})).toEqual(effects);
   const extremes=applyRating({bond:99,risk:18,resource:50},{...effects,bond:4,risk:-3});
   expect(extremes.values).toEqual({bond:100,risk:16,resource:48});
@@ -313,15 +315,18 @@ test("已出字后触发结局，同一作者流式接写并保留本轮正文",
   expect(s.story().turns[0].text).toBe(parts.join(""));
 });
 
-test("每本的维度 JSON 同步进入判分、续局、重写及历史快照",async()=>{
+test("每本的维度 JSON 同步进入判分、续局、重写及历史快照",async({onTestFinished})=>{
   const s=setup();
-  const base={story:"affair",stepLimit:3,softAt:80};
+  const rules={stepLimit:3,softAt:80};
   const dimension=(key:string,initial:number)=>({key,label:key+"名称",initial,meaning:key+"代表的后果",scale:"兑现承诺加2，失约减2"});
   const two=[dimension("credit",33),dimension("cash",15)];
   const four=[{...two[0],initial:85,label:"新名称"},dimension("time",20),dimension("room",60),dimension("proof",10)];
   const result=(keys:string[])=>({content:JSON.stringify({text:"她收起账单。",choices:["进门","结账","打电话"],progress:1,consequences:0,closure:0,trigger:"",
     effects:{...Object.fromEntries(keys.map(k=>[k,2])),reason:"她兑现了先前的约定。"}})});
-  s.game.setRules({...base,dimensions:two},"kp");
+  const source=ratings.ratingFor;
+  let dimensions=two;
+  const mock=vi.spyOn(ratings,"ratingFor").mockImplementation(id=>id==="affair" ? {rules,dimensions} : source(id));
+  onTestFinished(()=>mock.mockRestore());
   expect(s.story().values).toEqual({credit:33,cash:15});
   expect(s.story()).not.toHaveProperty("dimensions");
   expect(s.story()).not.toHaveProperty("direction");
@@ -334,10 +339,9 @@ test("每本的维度 JSON 同步进入判分、续局、重写及历史快照",
   expect(s.chat.mock.lastCall![0].messages[0].content).toContain(two[0].scale);
   expect(s.chat.mock.lastCall![0].messages[0].content).toContain("两个人说话要听得出分别");
   for(const invalid of [[two[0],two[0]],[{...two[0],initial:101}],[{...two[0],key:"constructor"}],[]]){
-    expect(()=>s.game.setRules({...base,stepLimit:1,dimensions:invalid},"kp")).toThrow();
-    expect(s.game.settings("affair")).toMatchObject({stepLimit:3,dimensions:two});
+    expect(()=>ratings.validatedDimensions(invalid)).toThrow();
   }
-  s.game.setRules({...base,dimensions:four},"kp");
+  dimensions=four;
   expect(s.story().values).toEqual({credit:35,time:20,room:60,proof:10});
   expect(s.story().turns[0]).toEqual(first);
   const ids=four.map(d=>d.key);
