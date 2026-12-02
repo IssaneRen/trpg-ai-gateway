@@ -146,7 +146,8 @@ export function auditedProvider(client:AiProvider,provider:string,model:string):
       db.prepare("UPDATE calls SET result='已返回' WHERE id=?").run(id);
       return reply;
     } catch(error) {
-      db.prepare("UPDATE calls SET result='失败' WHERE id=?").run(id);
+      const result=request.signal?.aborted && request.signal.reason?.name==="TimeoutError" ? "等待超时" : "失败";
+      db.prepare("UPDATE calls SET result=? WHERE id=?").run(result,id);
       throw error;
     }
   }};

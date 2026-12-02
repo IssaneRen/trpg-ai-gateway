@@ -10,6 +10,10 @@ export type Score = { progress:number; consequences:number; closure:number };
 export type Turn = { at?:string; rating?:Rating; action:string; text:string; choices:string[]; score?:Score; ending?:string; provider?:string; preference?:string };
 const initial: Score = {progress:0, consequences:0, closure:0};
 const limit = 50;
+const cursorBudgetMs = 120_000;
+function usesCursor(model?:ModelOption) {
+  return model?.id==="cursor" || model?.id.startsWith("cursor/");
+}
 type EnabledModel = ModelOption & {client:AiProvider};
 type StoryReply = Record<string, unknown> & {text:string};
 
@@ -104,12 +108,14 @@ export class StoryGame {
         const ds=route.find(option=>option.id==="deepseek")!;
         const selected=finish ? ds : route.find(option=>option.id===(body.provider ?? story.provider));
         if(!selected) reject(400,"所选提供商尚未配置，请选择已启用的模型。");
-        const deadline=Date.now()+55000;
+        const chapterBackup=finish ? undefined : route.find(option=>option.model!==selected.model);
+        // Leave time for the alternate author and a possible DeepSeek finale.
+        const deadline=Date.now()+(usesCursor(selected) || usesCursor(chapterBackup) ? 195_000 : 55_000);
         let retried=false;
         async function write<T>(primary:EnabledModel, backup:EnabledModel | undefined, messages:ChatMessage[],
           validate:(result:StoryReply)=>T, failure:string) {
           const attempt=async(author:EnabledModel, budget:number)=>{
-            const remaining=Math.min(budget,deadline-Date.now());
+            const remaining=Math.min(usesCursor(author) ? cursorBudgetMs : budget,deadline-Date.now());
             if(remaining<1) reject(502,failure);
             return validate(await generate(author.client,messages,remaining));
           };
@@ -132,9 +138,8 @@ export class StoryGame {
         let score=story.score, text="", choices:string[]=[];
         let author=selected.id;
         if(!finish) {
-          const backup=route.find(option=>option.model!==selected.model);
           const failure=route.length>1 ? "续写失败，进度已保留。请在「续写作者」中手动换个模型再试。" : "续写失败，当前仅启用一个模型，进度已保留，请稍后再试。";
-          const reply=await write(selected,backup,[{role:"system",content:system+ratingPrompt+
+          const reply=await write(selected,chapterBackup,[{role:"system",content:system+ratingPrompt+
             " text写剧情，choices给三个短行动。progress、consequences、closure是本轮带来的目标推进、选择产生的后果、已回收线索或承诺，每项为0至3整数（无0，轻微1，显著2，决定性3）。"+
             " trigger平时返回空字符串。唯一雷点："+setting.redLine+" 只有本轮已经发生且全部条件满足才用一句话写明事实；设想、玩笑、否定、普通挫折均不触发。不可自行编造雷点来结束。"},
             {role:"user",content:JSON.stringify(context)}],result=>chapter(score,round,result,story.values,story.rules),failure);

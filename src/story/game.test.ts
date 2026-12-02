@@ -179,3 +179,17 @@ test("重开保留已结束的局；玩家列表与详情都由登录账号限�
   expect(list("a","revision="+revision)).toMatchObject({archived:true,turns:[expect.anything(),expect.anything()]});
   expect(storyRecords(s.db,"kp",true,new URLSearchParams("scope=all&revision="+revision))).toMatchObject({owner:"a"});
 });
+
+test.each(["cursor","cursor/grok-4.7"])("Cursor 首选 %s 有独立等待时间，失败只提交一次备用结果",async id=>{
+  const s=setup();
+  if(id!=="cursor") s.providers.push({id,label:"Grok",model:"grok-4.7"});
+  const cursor=s.providers.find(p=>p.id===id)!;
+  cursor.client={chat:vi.fn().mockRejectedValue(Error("offline"))};
+  const timeout=vi.spyOn(AbortSignal,"timeout");
+  try {
+    await s.play({provider:id});
+    expect(timeout.mock.calls.map(([ms])=>ms)).toEqual([120000,55000]);
+    expect(s.story().turns).toHaveLength(1);
+    expect(s.story().turns[0].provider).toBe("deepseek");
+  } finally {timeout.mockRestore();}
+});
