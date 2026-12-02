@@ -12,21 +12,28 @@ export type Score = { progress:number; consequences:number; closure:number };
 export type Turn = { at?:string; rating?:Rating; action:string; text:string; choices:string[]; score?:Score; ending?:string; provider?:string; preference?:string };
 const initial: Score = {progress:0, consequences:0, closure:0};
 const limit = 50;
-const cursorBudgetMs = 120_000;
-function usesCursor(model?:ModelOption) {
-  return model?.id==="cursor" || model?.id.startsWith("cursor/");
-}
+const narrativeIdleMs = 30_000;
 type EnabledModel = ModelOption & {client:AiProvider};
 type StoryReply = Record<string, unknown> & {text:string};
 
-async function generate(client: AiProvider, messages: ChatMessage[], timeout:number, preview?:StoryPreview, disconnect?:AbortSignal):Promise<StoryReply> {
-  const timeoutSignal=AbortSignal.timeout(timeout);
-  const signal=disconnect ? AbortSignal.any([timeoutSignal,disconnect]) : timeoutSignal;
-  const reply=await client.chat({messages,signal,...(preview ? {onTextDelta:previewText(preview)} : {}),privateContent:true,jsonResponse:true});
-  const data=JSON.parse(reply.content);
-  if (typeof data?.text !== "string" || !data.text.trim() || data.text.length > 6000)
-    throw new Error("模型未返回有效正文");
-  return data;
+async function generate(client: AiProvider, messages: ChatMessage[], preview?:StoryPreview, disconnect?:AbortSignal):Promise<StoryReply> {
+  const idle = new AbortController();
+  const signal = disconnect ? AbortSignal.any([idle.signal,disconnect]) : idle.signal;
+  const timer = setTimeout(()=>idle.abort(new DOMException("正文输出超时","TimeoutError")),narrativeIdleMs);
+  try {
+    signal.throwIfAborted();
+    const onTextDelta = previewText(event=>{
+      if(signal.aborted)return;
+      if(event.type==="delta" && event.text.trim())timer.refresh();
+      preview?.(event);
+    });
+    const reply=await client.chat({messages,signal,onTextDelta,privateContent:true,jsonResponse:true});
+    signal.throwIfAborted();
+    const data=JSON.parse(reply.content);
+    if (typeof data?.text !== "string" || !data.text.trim() || data.text.length > 6000)
+      throw new Error("模型未返回有效正文");
+    return data;
+  } finally {clearTimeout(timer);}
 }
 
 export function addPoints(previous:Score, data:Record<string,unknown>):Score {
@@ -127,23 +134,20 @@ export class StoryGame {
         const selected=finish ? ds : route.find(option=>option.id===(body.provider ?? story.provider));
         if(!selected) reject(400,"所选提供商尚未配置，请选择已启用的模型。");
         const chapterBackup=finish ? undefined : route.find(option=>option.model!==selected.model);
-        // Leave time for the alternate author and a possible DeepSeek finale.
-        const deadline=Date.now()+(usesCursor(selected) || usesCursor(chapterBackup) ? 195_000 : 55_000);
         let retried=false;
         async function write<T>(primary:EnabledModel, backup:EnabledModel | undefined, messages:ChatMessage[],
           validate:(result:StoryReply)=>T, failure:string) {
-          const attempt=async(author:EnabledModel, budget:number)=>{
-            const remaining=Math.min(usesCursor(author) ? cursorBudgetMs : budget,deadline-Date.now());
-            if(remaining<1) reject(502,failure);
+          const attempt=async(author:EnabledModel)=>{
+            disconnect?.throwIfAborted();
             preview?.({type:"reset"});
-            return validate(await generate(author.client,messages,remaining,preview,disconnect));
+            return validate(await generate(author.client,messages,preview,disconnect));
           };
           const canRetry=backup && !retried;
-          try { return {value:await attempt(primary,canRetry ? 25000 : 55000),author:primary.id}; }
+          try { return {value:await attempt(primary),author:primary.id}; }
           catch { if(!canRetry) reject(502,failure); }
           checkSession();
           retried=true;
-          try { return {value:await attempt(backup,55000),author:backup.id}; }
+          try { return {value:await attempt(backup),author:backup.id}; }
           catch { reject(502,failure); }
         }
         const round=story.turns.length+1;
@@ -159,7 +163,7 @@ export class StoryGame {
         if(!finish) {
           const failure=route.length>1 ? "续写失败，进度已保留。请在「续写作者」中手动换个模型再试。" : "续写失败，当前仅启用一个模型，进度已保留，请稍后再试。";
           const reply=await write(selected,chapterBackup,[{role:"system",content:system+ratingPrompt+
-            " text写剧情，choices给三个短行动。progress、consequences、closure是本轮带来的目标推进、选择产生的后果、已回收线索或承诺，每项为0至3整数（无0，轻微1，显著2，决定性3）。"+
+            " 普通回合必须返回这个完整结构，字段名逐一照写：{\"text\":\"剧情\",\"choices\":[\"行动一\",\"行动二\",\"行动三\"],\"progress\":0,\"consequences\":0,\"closure\":0,\"trigger\":\"\",\"effects\":{\"bond\":0,\"risk\":0,\"resource\":0,\"reason\":\"评分依据\"}}。progress、consequences、closure是本轮带来的目标推进、选择产生的后果、已回收线索或承诺，每项为0至3整数（无0，轻微1，显著2，决定性3）。"+
             " trigger平时返回空字符串。唯一雷点："+setting.redLine+" 只有本轮已经发生且全部条件满足才用一句话写明事实；设想、玩笑、否定、普通挫折均不触发。不可自行编造雷点来结束。"},
             {role:"user",content:JSON.stringify(context)}],result=>chapter(score,round,result,story.values,story.rules),failure);
           ({score,text,choices,ending,rating}=reply.value);

@@ -181,18 +181,56 @@ test("重开保留已结束的局；玩家列表与详情都由登录账号限�
   expect(storyRecords(s.db,"kp",true,new URLSearchParams("scope=all&revision="+revision))).toMatchObject({owner:"a"});
 });
 
-test.each(["cursor","cursor/grok-4.7"])("Cursor 首选 %s 有独立等待时间，失败只提交一次备用结果",async id=>{
-  const s=setup();
-  if(id!=="cursor") s.providers.push({id,label:"Grok",model:"grok-4.7"});
-  const cursor=s.providers.find(p=>p.id===id)!;
-  cursor.client={chat:vi.fn().mockRejectedValue(Error("offline"))};
-  const timeout=vi.spyOn(AbortSignal,"timeout");
+test("第 27 秒开始出字，跨过第 30 秒继续同一作者并保存",async()=>{
+  vi.useFakeTimers();
   try {
-    await s.play({provider:id});
-    expect(timeout.mock.calls.map(([ms])=>ms)).toEqual([120000,55000]);
+    const s=setup();
+    s.providers.find(p=>p.id==="cursor")!.client={chat:async r=>{
+      await new Promise(resolve=>setTimeout(resolve,27000));
+      r.onTextDelta?.('{"text":"风');
+      await new Promise(resolve=>setTimeout(resolve,24000));
+      r.onTextDelta?.('落了。"');
+      r.signal!.throwIfAborted();
+      return {content:JSON.stringify({text:"风落了。",choices:["走","等","问"],progress:1,consequences:1,closure:0,trigger:"",effects})};
+    }};
+    const play=s.play({provider:"cursor"});
+    await vi.advanceTimersByTimeAsync(51000);
+    await play;
+    expect(s.chat).not.toHaveBeenCalled();
+    expect(s.story().turns).toMatchObject([{provider:"cursor",text:"风落了。"}]);
+  } finally {vi.useRealTimers();}
+});
+
+test.each([false,true])("仅新增正文延长等待，停写 30 秒切换一次备用，已开始输出=%s",async started=>{
+  vi.useFakeTimers();
+  try {
+    const s=setup();
+    let feed!:(part:string)=>void;
+    let signal!:AbortSignal;
+    s.providers.find(p=>p.id==="cursor")!.client={chat:r=>new Promise((_,reject)=>{
+      feed=r.onTextDelta!;
+      signal=r.signal!;
+      signal.addEventListener("abort",()=>reject(signal.reason),{once:true});
+    })};
+    const play=s.play({provider:"cursor"});
+    await vi.advanceTimersByTimeAsync(27000);
+    if(started) {
+      feed('{"text":"开');
+      await vi.advanceTimersByTimeAsync(27000);
+      feed('门');
+    }
+    feed(started ? '","choices":["观察' : '{"choices":["观察');
+    await vi.advanceTimersByTimeAsync(started ? 29999 : 2999);
+    feed('走廊');
+    expect(signal.aborted).toBe(false);
+    expect(s.chat).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1);
+    await play;
+    expect(signal.reason.name).toBe("TimeoutError");
+    expect(s.chat).toHaveBeenCalledTimes(1);
     expect(s.story().turns).toHaveLength(1);
     expect(s.story().turns[0].provider).toBe("deepseek");
-  } finally {timeout.mockRestore();}
+  } finally {vi.useRealTimers();}
 });
 
 test("进行中重开、重复提交、独立选择旧局、越权和版本冲突",async()=>{
