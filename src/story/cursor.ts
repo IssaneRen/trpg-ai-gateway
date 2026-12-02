@@ -5,7 +5,7 @@ import { join } from "node:path";
 import type { AiProvider } from "../types.js";
 
 export function cursorClient(apiKey:string, model:string):AiProvider {
-  return {async chat({messages,signal}) {
+  return {async chat({messages,signal,onTextDelta}) {
     signal?.throwIfAborted();
     const cwd=await mkdtemp(join(tmpdir(),"story-cursor-"));
     try {
@@ -15,13 +15,18 @@ export function cursorClient(apiKey:string, model:string):AiProvider {
           stdio:["ignore","ignore","ignore","ipc"]
         });
         let reply:string | undefined;
-        child.once("message",value=>{ if(typeof value==="string") reply=value; });
+        child.on("message",value=>{
+          if(typeof value==="string") reply=value;
+          else if(value && typeof value==="object" && "delta" in value && typeof value.delta==="string"){
+            try {onTextDelta?.(value.delta);}catch(error){child.kill("SIGKILL");reject(error);}
+          }
+        });
         child.once("error",reject);
         child.once("exit",code=>{
           if(code===0 && reply) resolve(reply);
           else reject(new Error("Cursor 未返回正文"));
         });
-        child.send({apiKey,model,messages},error=>{if(error) reject(error);});
+        child.send({apiKey,model,messages,stream:!!onTextDelta},error=>{if(error) reject(error);});
       });
       return {content};
     } finally { await rm(cwd,{recursive:true,force:true,maxRetries:3}); }

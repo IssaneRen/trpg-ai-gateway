@@ -1,5 +1,6 @@
 import type { AiProvider } from "../types.js";
 
+import { streamCompletion } from "../ai/stream.js";
 import { effectsSchema } from "./ratings.js";
 import { cursorClient } from "./cursor.js";
 import { createOpenAiCompatibleProvider, type OpenAiCompatibleProviderConfig } from "../ai/openai-compatible.js";
@@ -8,19 +9,20 @@ export type ModelOption = { id: string; label: string; model: string; client?: A
 
 // Both optional providers support the Responses API. The browser only sees the public catalog.
 function responsesClient(url: string, model: string, key: string): AiProvider {
-  return { async chat({messages,signal}) {
+  return { async chat({messages,signal,onTextDelta}) {
     const response = await fetch(url, {
       method: "POST", signal,
       headers: {authorization: "Bearer " + key, "content-type": "application/json"},
-      body: JSON.stringify({model, store:false, input:messages, text:{format:{type:"json_schema",
+      body: JSON.stringify({model, ...(onTextDelta ? {stream:true} : {}), store:false, input:messages, text:{format:{type:"json_schema",
         name:"story_turn", strict:true, schema:{
           type:"object", additionalProperties:false, required:["text","choices","progress","consequences","closure","trigger","effects"],
-          properties:{effects:effectsSchema,text:{type:"string"}, choices:{type:"array",items:{type:"string"}},
+          properties:{text:{type:"string"},effects:effectsSchema, choices:{type:"array",items:{type:"string"}},
             progress:{type:"integer"}, consequences:{type:"integer"}, closure:{type:"integer"}, trigger:{type:"string"}}
         }
       }}})
     });
     if (!response.ok) throw new Error("提供商请求失败");
+    if(onTextDelta)return streamCompletion(response,"responses",onTextDelta);
     const data = await response.json() as {status:string;output?:{type:string;content?:{type:string;text?:string}[]}[]};
     if (data.status !== "completed") throw new Error("生成未完成");
     const content = data.output?.filter(item=>item.type==="message")

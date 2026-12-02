@@ -402,6 +402,8 @@ export function createApp(config: RuntimeConfig = loadRuntimeConfig(), options: 
   const server = createServer(async (request, response) => {
     const received = now();
     let record: number | undefined;
+    let streamStatus:number|undefined;
+    let streamingStory=false;
     function withCalls<T>(task: () => Promise<T>) {
       return record === undefined ? task() : auditScope.run({log:getAudit(),id:record},task);
     }
@@ -422,7 +424,7 @@ export function createApp(config: RuntimeConfig = loadRuntimeConfig(), options: 
         const log = getAudit();
         const id = record = log.start(kind,label,kind==="story" && request.method==="GET" ? "读取剧本架" : label,received.toISOString(),auditIp(request));
         response.once("close",()=>{
-          try { log.end(id,response.writableFinished ? response.statusCode : 499); }
+          try { log.end(id,response.writableFinished ? streamStatus ?? response.statusCode : 499); }
           catch { console.error("无法更新审计记录的完成状态",id); }
         });
       }
@@ -523,10 +525,29 @@ export function createApp(config: RuntimeConfig = loadRuntimeConfig(), options: 
           catch { reject(400, "行动格式错误"); }
           if (!body || typeof body !== "object" || Array.isArray(body)) reject(400, "行动格式错误");
           const script = stories.find(item=>item.id===body.story);
-          games = await withCalls(() => storyGame!.play(owner,body,checkSession,runId=>{
+          const stream=request.headers.accept==="application/x-ndjson" && body.restart!==true;
+          const disconnect=new AbortController();
+          if(stream)response.once("close",()=>disconnect.abort());
+          const checkLive=()=>{
+            if(disconnect.signal.aborted)reject(499,"连接已断开");
+            checkSession();
+          };
+          const send=(event:unknown)=>{
+            checkLive();
+            if(!response.headersSent) {
+              streamingStory=true;
+              response.writeHead(200,{...corsHeaders,"Content-Type":"application/x-ndjson; charset=utf-8","Cache-Control":"private, no-store","X-Accel-Buffering":"no"});
+            }
+            response.write(JSON.stringify(event)+"\n");
+          };
+          games = await withCalls(() => storyGame!.play(owner,body,checkLive,runId=>{
             if(script) getAudit().attachStory(record!,owner,script.id,script.title,
               body.restart===true ? "新开一局" : body.finish===true ? "主动结局" : "提交行动",runId);
-          }));
+          },stream ? send : undefined,stream ? disconnect.signal : undefined));
+          if(stream) {
+            send({type:"done",owner,game:games.find(g=>g.id===body.story),providers:storyGame.options()});
+            response.end();return;
+          }
         } else reject(405, "不支持的操作");
         writeJson(response, 200, {owner,games,providers:storyGame.options()}, corsHeaders);
         return;
@@ -1239,6 +1260,12 @@ export function createApp(config: RuntimeConfig = loadRuntimeConfig(), options: 
         error instanceof Error && "statusCode" in error
           ? Number((error as Error & { statusCode: number }).statusCode)
           : 400;
+      if(response.destroyed)return;
+      if(streamingStory) {
+        streamStatus=statusCode;
+        const message=error instanceof Error && "statusCode" in error ? error.message : "本轮生成中断，请刷新核对进度。";
+        response.end(JSON.stringify({type:"error",status:statusCode,error:message})+"\n");return;
+      }
       writeJson(
         response,
         statusCode,

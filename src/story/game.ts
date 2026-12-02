@@ -4,6 +4,7 @@ import { reject } from "../auth/accounts.js";
 import type { AiProvider, ChatMessage } from "../types.js";
 import type { ModelOption, StoryProviders } from "./providers.js";
 import { applyRating, initialValues, labels, ratingPrompt, replyEffects, standardRules, validRules, type Rating } from "./ratings.js";
+import {previewText,type StoryPreview} from "./preview.js";
 import { initializeRuns,insertRun } from "./runs.js";
 import { stories } from "./stories.js";
 
@@ -18,8 +19,10 @@ function usesCursor(model?:ModelOption) {
 type EnabledModel = ModelOption & {client:AiProvider};
 type StoryReply = Record<string, unknown> & {text:string};
 
-async function generate(client: AiProvider, messages: ChatMessage[], timeout:number):Promise<StoryReply> {
-  const reply=await client.chat({messages,signal:AbortSignal.timeout(timeout),privateContent:true,jsonResponse:true});
+async function generate(client: AiProvider, messages: ChatMessage[], timeout:number, preview?:StoryPreview, disconnect?:AbortSignal):Promise<StoryReply> {
+  const timeoutSignal=AbortSignal.timeout(timeout);
+  const signal=disconnect ? AbortSignal.any([timeoutSignal,disconnect]) : timeoutSignal;
+  const reply=await client.chat({messages,signal,...(preview ? {onTextDelta:previewText(preview)} : {}),privateContent:true,jsonResponse:true});
   const data=JSON.parse(reply.content);
   if (typeof data?.text !== "string" || !data.text.trim() || data.text.length > 6000)
     throw new Error("模型未返回有效正文");
@@ -95,7 +98,7 @@ export class StoryGame {
         ending:last?.ending ?? "",provider:route.find(p=>p.id===saved)?.id ?? route[0].id};
     });
   }
-  async play(owner:string,body:Record<string,unknown>,checkSession:()=>void, attachRun?:(id:string)=>void) {
+  async play(owner:string,body:Record<string,unknown>,checkSession:()=>void, attachRun?:(id:string)=>void, preview?:StoryPreview, disconnect?:AbortSignal) {
     if(this.busy.has(owner)) reject(409,"上一回合正在写作，请稍候。");
     if(body.runId!=null && (typeof body.runId!=="string" || !body.runId)) reject(400,"游戏编号无效");
     const story=this.catalog(owner,String(body.story),body.runId as string|undefined).find(item=>item.id===body.story);
@@ -132,7 +135,8 @@ export class StoryGame {
           const attempt=async(author:EnabledModel, budget:number)=>{
             const remaining=Math.min(usesCursor(author) ? cursorBudgetMs : budget,deadline-Date.now());
             if(remaining<1) reject(502,failure);
-            return validate(await generate(author.client,messages,remaining));
+            preview?.({type:"reset"});
+            return validate(await generate(author.client,messages,remaining,preview,disconnect));
           };
           const canRetry=backup && !retried;
           try { return {value:await attempt(primary,canRetry ? 25000 : 55000),author:primary.id}; }
@@ -147,7 +151,7 @@ export class StoryGame {
         const history=story.turns.map(({action,text})=>({行动:action,后果:text}));
         const context={状态名称:story.labels,当前状态:story.values,开场:setting.opening,历史:history,回合:round,本回合行动:action.trim()};
         const system="你是中文互动小说作者。用第二人称写120至220字，有具体行动和后果。剧本《"+setting.title+"》。"+setting.direction+
-          " 旧存档可能写过结局，把它作为上一章，承接其后果继续。据当前状态写下一步：高信任让合作更容易，高风险让失误更有代价，余力不足需要取舍。数值本身不触发雷点。普通回合不要擅自完结。以JSON对象回复。";
+          " 旧存档可能写过结局，把它作为上一章，承接其后果继续。据当前状态写下一步：高信任让合作更容易，高风险让失误更有代价，余力不足需要取舍。数值本身不触发雷点。普通回合不要擅自完结。以JSON对象回复，第一个字段为text，先写正文。";
         let ending=finish ? "玩家主动收尾" : "";
         let rating:Rating;
         let score=story.score, text="", choices:string[]=[];

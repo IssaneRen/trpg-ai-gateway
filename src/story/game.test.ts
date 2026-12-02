@@ -233,3 +233,19 @@ test("旧当前局和历史归档只迁移一次，原版本链接与管理日�
   expect(story).toMatchObject({number:2,runCount:2,runId:"legacy-session",turns:JSON.parse(turns)});
   expect(storyRecords(db,"a",false,new URLSearchParams("revision=story_archives"))).toMatchObject({number:1,turns:JSON.parse(turns)});
 });
+
+test("换作者清掉半段草稿，只保存通过校验的回合",async()=>{
+  const s=setup();
+  s.providers.find(p=>p.id==="grok")!.client={chat:async r=>{
+    r.onTextDelta?.('{"text":"半句');throw Error();
+  }};
+  s.chat.mockImplementationOnce(async r=>{
+    const full={text:"雨停了",choices:["走","等","留"],trigger:"",effects,progress:1,closure:0,consequences:1};
+    r.onTextDelta?.('{"text":"雨');r.onTextDelta?.('停了"');
+    return {content:JSON.stringify(full)};
+  });
+  const events:unknown[]=[];
+  await s.game.play("a",{story:"affair",revision:"",action:"走",provider:"grok"},()=>{},undefined,e=>events.push(e));
+  expect(events).toEqual([{type:"reset"},{type:"delta",text:"半句"},{type:"reset"},{type:"delta",text:"雨"},{type:"delta",text:"停了"}]);
+  expect(s.story().turns).toHaveLength(1);expect(s.story().turns[0].text).toBe("雨停了");
+});

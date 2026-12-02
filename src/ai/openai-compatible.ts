@@ -1,5 +1,7 @@
 import type { AiProvider, ChatResponse, ProviderChatRequest } from "../types.js";
 
+import { streamCompletion } from "./stream.js";
+
 export interface OpenAiCompatibleProviderConfig {
   baseUrl: string;
   model: string;
@@ -18,6 +20,7 @@ export function createOpenAiCompatibleProvider(
     async chat(request: ProviderChatRequest): Promise<ChatResponse> {
       const payload = {
         model: config.model,
+        ...(request.onTextDelta ? {stream:true} : {}),
         ...(request.jsonResponse ? { response_format: { type: "json_object" } } : {}),
         ...(request.jsonResponse && new URL(baseUrl).hostname === "api.deepseek.com"
           ? { thinking: { type: "disabled" } } : {}),
@@ -40,6 +43,7 @@ export function createOpenAiCompatibleProvider(
         throw new Error(`AI provider request failed: ${response.status} ${text}`);
       }
 
+      if(request.onTextDelta)return streamCompletion(response,"chat",request.onTextDelta);
       const data = (await response.json()) as {
         choices?: Array<{ message?: { content?: string } }>;
       };
