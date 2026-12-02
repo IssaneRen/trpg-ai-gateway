@@ -13,7 +13,7 @@ function setup(points=1, trigger="", env:NodeJS.ProcessEnv={}) {
   const chat=vi.fn(async(_request:import("../types.js").ProviderChatRequest)=>({content:JSON.stringify(output)}));
   const providers=storyProviders({chat},"ds",{});
   const game=new StoryGame(db,providers,env);
-  const story=()=>game.catalog("a")[0];
+  const story=()=>game.catalog("a").find(item=>item.id==="affair")!;
   const play=(fields:Record<string,unknown>={})=>game.play("a",{story:story().id,revision:story().revision,action:"继续",...fields},()=>{});
   function seed(n:number) {
     insertRun(db,"a",story().id,"test-run","old",JSON.stringify(Array.from({length:n},()=>({action:"旧行动",text:"旧章节",choices:[]}))),null);
@@ -30,7 +30,7 @@ test("旧版六回合结局可续玩，可以主动收尾和重开，其他账�
   expect(s.story().ending).toBe("");
   await s.play({finish:true});
   expect(s.story().ending).toBe("玩家主动收尾");
-  expect(s.game.catalog("b")[0].turns).toEqual([]);
+  expect(s.game.catalog("b").find(item=>item.id==="affair")!.turns).toEqual([]);
   await expect(s.play()).rejects.toMatchObject({statusCode:409});
   await s.play({restart:true});expect(s.story().turns).toEqual([]);
 });
@@ -126,7 +126,7 @@ test("首选失败后会话已撤销时不会向备用发送剧情",async()=>{
 test("Cursor 模型列表去重，可单独选定第二个 Cursor 模型",()=>{
   const authors=storyProviders({chat:vi.fn()},"ds",{CURSOR_API_KEY:"private-test",STORY_CURSOR_MODELS:"first,second,first"});
   const game=new StoryGame(new DatabaseSync(":memory:"),authors,{STORY_ROUTE_AFFAIR:"cursor/second,cursor"});
-  expect(game.catalog("a")[0].provider).toBe("cursor/second");
+  expect(game.catalog("a").find(item=>item.id==="affair")!.provider).toBe("cursor/second");
   expect(game.options().filter(a=>a.id.startsWith("cursor")).map(a=>a.model)).toEqual(["first","second"]);
   expect(JSON.stringify(game.options())).not.toContain("private-test");
 });
@@ -244,7 +244,7 @@ test("进行中重开、重复提交、独立选择旧局、越权和版本冲�
   expect(s.chat).toHaveBeenCalledTimes(1);
   await s.play({runId:second.runId,action:"第二条路"});
   expect(s.chat.mock.lastCall![0].messages[1].content).not.toContain("只属于第一局的事");
-  const result=(await s.play({runId:first.runId,revision:first.revision}))[0];
+  const result=(await s.play({runId:first.runId,revision:first.revision})).find(item=>item.id==="affair")!;
   expect(result).toMatchObject({runId:first.runId,number:1,runCount:2});
   expect(result.turns).toHaveLength(2);
   expect(s.chat.mock.lastCall![0].messages[1].content).not.toContain("第二条路");
@@ -252,7 +252,7 @@ test("进行中重开、重复提交、独立选择旧局、越权和版本冲�
   await expect(s.play({runId:first.runId,revision:first.revision})).rejects.toMatchObject({statusCode:409});
   expect(()=>s.game.catalog("b",first.id,first.runId!)).toThrow();
   await expect(s.game.play("b",{story:first.id,runId:first.runId,revision:result.revision,action:"继续"},()=>{})).rejects.toMatchObject({statusCode:404});
-  expect(s.game.catalog("a")[1].runCount).toBe(0);
+  expect(s.game.catalog("a").find(item=>item.id==="stream")!.runCount).toBe(0);
   expect(storyRecords(s.db,"a",false,new URLSearchParams("run="+first.runId))).toMatchObject({runId:first.runId,number:1});
 });
 
@@ -288,7 +288,7 @@ test("当前回合原位重写同一行动，分数从上轮起算，失败保�
   await expect(s.play({...base,regenerate:1})).rejects.toMatchObject({statusCode:400});
   const previousReply=JSON.parse((await s.chat.mock.results[1].value).content);
   s.chat.mockResolvedValueOnce({content:JSON.stringify({...previousReply,text:"你问出了新的价钱。"})});
-  const updated=(await s.play({...base,action:"伪造行动"}))[0];
+  const updated=(await s.play({...base,action:"伪造行动"})).find(item=>item.id==="affair")!;
   expect(updated).toMatchObject({runId:original.runId,runCount:1,values:original.values,score:original.score});
   expect(updated.turns).toHaveLength(2);
   expect(updated.turns[0]).toEqual(original.turns[0]);

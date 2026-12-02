@@ -4,6 +4,9 @@ export type Values = Record<Axis,number>;
 export type Rating = {values:Values; delta:Values; reason:string; retrospective:boolean};
 
 const profiles:Record<string,[string,string,string]> = {
+  "ferry-clock":["船岸信任","误判风险","核查时间"],
+  "mirror-print":["受访者信任","误署风险","布展余时"],
+  "fourteenth-line":["供稿人信任","误校风险","校勘余力"],
   affair:["伴侣信任","关系危机","协商余地"], stream:["观众好感","频道风险","运营余力"],
   porter:["搭档信任","受伤风险","体力"], provider:["伴侣信任","财务压力","可支配余力"],
   nightshop:["街坊信任","运营风险","当班精力"], "dating-show":["嘉宾好感","舆论风险","表达空间"],
