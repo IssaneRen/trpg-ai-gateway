@@ -416,13 +416,14 @@ export function createApp(config: RuntimeConfig = loadRuntimeConfig(), options: 
       );
       const rawPath = (request.url ?? "/").split(/[?#]/)[0];
 
-      const kind = url.pathname === "/api/story" ? "story" :
+      const deletingStory = url.pathname === "/api/story/records" && request.method === "DELETE";
+      const kind = url.pathname === "/api/story" || deletingStory ? "story" :
         url.pathname === "/api/chat" ? "chat" : url.pathname === "/api/internal/qq-chatbot/talk" ? "qq" :
         url.pathname === "/api/account/login" ? "login" : undefined;
       if (kind && request.method !== "OPTIONS") {
         const label = {story:"文游",chat:"NPC 对话",qq:"QQ 对话",login:"账号登录"}[kind];
         const log = getAudit();
-        const id = record = log.start(kind,label,kind==="story" && request.method==="GET" ? "读取剧本架" : label,received.toISOString(),auditIp(request));
+        const id = record = log.start(kind,label,deletingStory ? "删除对话记录" : kind==="story" && request.method==="GET" ? "读取剧本架" : label,received.toISOString(),auditIp(request));
         response.once("close",()=>{
           try { log.end(id,response.writableFinished ? streamStatus ?? response.statusCode : 499); }
           catch { console.error("无法更新审计记录的完成状态",id); }
@@ -483,10 +484,17 @@ export function createApp(config: RuntimeConfig = loadRuntimeConfig(), options: 
         }
         response.setHeader("Cache-Control", "private, no-store");
         if(url.pathname==="/api/story/records") {
-          if(request.method!=="GET") reject(405,"只支持查看记录");
-          const {storyRecords}=await import("./story/records.js");
+          const {storyRecords,deleteStoryRecord}=await import("./story/records.js");
           const actor=db.current(sessionKey(request) || "");
           if(!actor) reject(401,"请先登录");
+          if(deletingStory) {
+            const removed=deleteStoryRecord(db.db,actor.role==="admin",url.searchParams);
+            const story=stories.find(s=>s.id===removed.story);
+            getAudit().attachStory(record!,String(removed.owner),String(removed.story),story?.title ?? String(removed.story),"删除对话记录",String(removed.runId));
+            writeJson(response,200,{deleted:true},corsHeaders);
+            return;
+          }
+          if(request.method!=="GET") reject(405,"请求方式不支持");
           writeJson(response,200,storyRecords(db.db,String(actor.playerId),actor.role==="admin",url.searchParams),corsHeaders);
           return;
         }

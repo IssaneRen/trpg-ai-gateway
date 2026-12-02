@@ -3,7 +3,7 @@ import {expect,test,vi} from "vitest";
 import * as ratings from "./ratings.js";
 import {applyRating,replyEffects} from "./ratings.js";
 import {insertRun} from "./runs.js";
-import {storyRecords} from "./records.js";
+import {storyRecords,deleteStoryRecord} from "./records.js";
 import {StoryGame} from "./game.js";
 import {storyProviders} from "./providers.js";
 
@@ -184,12 +184,14 @@ test("重开保留已结束的局；玩家列表与详情都由登录账号限�
   expect(storyRecords(s.db,"kp",true,new URLSearchParams("scope=all&revision="+revision))).toMatchObject({owner:"a"});
 });
 
-test("第 45 秒开始出字，跨过第 60 秒继续同一作者并保存",async()=>{
+test("Cursor Grok 第 89 秒开始出字，之后继续同一作者并保存",async()=>{
   vi.useFakeTimers();
   try {
     const s=setup();
-    s.providers.find(p=>p.id==="cursor")!.client={chat:async r=>{
-      await new Promise(resolve=>setTimeout(resolve,45000));
+    const cursor=s.providers.find(p=>p.id==="cursor")!;
+    cursor.model="grok-4.7";
+    cursor.client={chat:async r=>{
+      await new Promise(resolve=>setTimeout(resolve,89000));
       r.onTextDelta?.('{"text":"风');
       await new Promise(resolve=>setTimeout(resolve,180000));
       r.onTextDelta?.('落了。"');
@@ -197,28 +199,28 @@ test("第 45 秒开始出字，跨过第 60 秒继续同一作者并保存",asyn
       return {content:JSON.stringify({text:"风落了。",choices:["走","等","问"],progress:1,consequences:1,closure:0,trigger:"",effects})};
     }};
     const play=s.play({provider:"cursor"});
-    await vi.advanceTimersByTimeAsync(225000);
+    await vi.advanceTimersByTimeAsync(269000);
     await play;
     expect(s.chat).not.toHaveBeenCalled();
     expect(s.story().turns).toMatchObject([{provider:"cursor",text:"风落了。"}]);
   } finally {vi.useRealTimers();}
 });
 
-test("首字超时前心跳和选项不延长等待",async()=>{
+test.each([["grok",90000],["cursor",60000]] as const)("%s 等待首字 %i 毫秒，心跳和选项不延长等待",async(id,deadline)=>{
   vi.useFakeTimers();
   try {
     const s=setup();
     let feed!:(part:string)=>void;
     let signal!:AbortSignal;
-    s.providers.find(p=>p.id==="cursor")!.client={chat:r=>new Promise((_,reject)=>{
+    s.providers.find(p=>p.id===id)!.client={chat:r=>new Promise((_,reject)=>{
       feed=r.onTextDelta!;
       signal=r.signal!;
       signal.addEventListener("abort",()=>reject(signal.reason),{once:true});
     })};
-    const play=s.play({provider:"cursor"});
+    const play=s.play({provider:id});
     await vi.advanceTimersByTimeAsync(27000);
     feed('{"choices":["观察');
-    await vi.advanceTimersByTimeAsync(32999);
+    await vi.advanceTimersByTimeAsync(deadline-27001);
     feed('走廊');
     expect(signal.aborted).toBe(false);
     expect(s.chat).not.toHaveBeenCalled();
@@ -369,4 +371,21 @@ test("续写和重写区分自选与自写行动，未选选项不进入人物�
   expect(JSON.stringify(context.历史)).not.toContain("问阿岑今天为什么来");
   await s.play({regenerate:2,runId:s.story().runId});
   expect(JSON.parse(s.chat.mock.lastCall![0].messages[1].content)).toEqual(context);
+});
+
+test("管理员按局及当前版本删除，保留其他局，玩家不能删除",async()=>{
+  const s=setup();
+  await s.play();
+  const first=s.story();
+  const params=new URLSearchParams({run:first.runId!,revision:first.revision});
+  expect(()=>deleteStoryRecord(s.db,false,params)).toThrow("管理员");
+  await s.play();
+  expect(()=>deleteStoryRecord(s.db,true,params)).toThrow("新进度");
+  params.set("revision",s.story().revision);
+  await s.play({restart:true});
+  const second=s.story();
+  deleteStoryRecord(s.db,true,params);
+  expect(s.story()).toMatchObject({runCount:1,number:2,runId:second.runId});
+  expect(()=>storyRecords(s.db,"a",false,params)).toThrow("不存在");
+  expect(()=>deleteStoryRecord(s.db,true,params)).toThrow("已经删除");
 });

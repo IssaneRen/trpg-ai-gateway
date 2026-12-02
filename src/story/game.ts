@@ -16,14 +16,14 @@ const initial: Score = {progress:0, consequences:0, closure:0};
 const limit = 50;
 const fictionSkill=matter(readFileSync(new URL("../../skills/story-fiction/SKILL.md",import.meta.url),"utf8")).content.trim();
 if(!fictionSkill) throw Error("文游写作 skill 为空");
-const firstNarrativeMs = 60_000;
 type EnabledModel = ModelOption & {client:AiProvider};
 type StoryReply = Record<string, unknown> & {text:string};
 
-async function generate(client: AiProvider, messages: ChatMessage[], effectKeys:string[], preview?:StoryPreview, disconnect?:AbortSignal, alreadyWriting=false):Promise<StoryReply> {
+async function generate(author: EnabledModel, messages: ChatMessage[], effectKeys:string[], preview?:StoryPreview, disconnect?:AbortSignal, alreadyWriting=false):Promise<StoryReply> {
   const idle = new AbortController();
   const signal = disconnect ? AbortSignal.any([idle.signal,disconnect]) : idle.signal;
   const expire=()=>idle.abort(new DOMException("正文输出超时","TimeoutError"));
+  const firstNarrativeMs=author.id==="grok" || /^grok(?:-|$)/i.test(author.model) ? 90_000 : 60_000;
   const timer=alreadyWriting ? undefined : setTimeout(expire,firstNarrativeMs);
   try {
     signal.throwIfAborted();
@@ -32,7 +32,7 @@ async function generate(client: AiProvider, messages: ChatMessage[], effectKeys:
       if(event.type==="delta" && event.text.trim())clearTimeout(timer);
       preview?.(event);
     });
-    const reply=await client.chat({messages,signal,effectKeys,onTextDelta,privateContent:true,jsonResponse:true});
+    const reply=await author.client.chat({messages,signal,effectKeys,onTextDelta,privateContent:true,jsonResponse:true});
     signal.throwIfAborted();
     const data=JSON.parse(reply.content);
     if (typeof data?.text !== "string" || !data.text.trim() || data.text.length > 6000)
@@ -86,7 +86,7 @@ export class StoryGame {
   catalog(owner:string, selectedStory?:string, runId?:string) {
     return stories.map(({id,title,genre,role,premise,opening,choices,redLine})=>{
       const story={id,title,genre,role,premise,opening,choices,redLine};
-      const count=Number(this.db.prepare("SELECT MAX(number) AS n FROM story_runs WHERE owner=? AND story=?").get(owner,story.id)?.n ?? 0);
+      const count=Number(this.db.prepare("SELECT COUNT(*) AS n FROM story_runs WHERE owner=? AND story=?").get(owner,story.id)?.n ?? 0);
       const selected=story.id===selectedStory && runId;
       const row=selected
         ? this.db.prepare("SELECT * FROM story_runs WHERE owner=? AND story=? AND runId=?").get(owner,story.id,runId!)
@@ -154,7 +154,7 @@ export class StoryGame {
             const continuing=!!locked;
             let separator=continuing;
             if(!continuing)preview?.({type:"reset"});
-            return validate(await generate(author.client,messages,keys,event=>{
+            return validate(await generate(author,messages,keys,event=>{
               if(event.type!=="delta")return;
               if(event.text.trim())locked=author;
               preview?.({type:"delta",text:(separator ? "\n\n" : "")+event.text});

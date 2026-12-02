@@ -18,7 +18,7 @@ export function storyRecords(db:DatabaseSync, actor:string, admin:boolean, param
     if(!row) reject(404,"游玩记录不存在或已更新，请返回列表");
     const story=stories.find(item=>item.id===row.story)!;
     const turns=JSON.parse(String(row.turns)) as Turn[];
-    return {owner:row.owner,story:story.id,title:story.title,labels:labels(story.id),number:row.number,runId:row.runId,archived:!!turns.at(-1)?.ending,
+    return {canDelete:admin,revision:row.revision,owner:row.owner,story:story.id,title:story.title,labels:labels(story.id),number:row.number,runId:row.runId,archived:!!turns.at(-1)?.ending,
       opening:story.opening,turns};
   }
   const page=Number(params.get("page") || "1");
@@ -26,5 +26,17 @@ export function storyRecords(db:DatabaseSync, actor:string, admin:boolean, param
   const rows=db.prepare(`SELECT owner,story,runId,number,revision,json_array_length(turns) AS rounds,
     updated AS at,json_extract(turns,'$[#-1].ending') AS ending
     FROM story_runs WHERE 1=1`+filter+" ORDER BY at DESC,owner,story,number DESC LIMIT 21 OFFSET ?").all(...args,(page-1)*20);
-  return {page,storyTitle:stories.find(s=>s.id===storyFilter)?.title,more:rows.length>20,rows:rows.slice(0,20).map(row=>({...row,title:stories.find(s=>s.id===row.story)?.title ?? row.story}))};
+  return {canDelete:admin,page,storyTitle:stories.find(s=>s.id===storyFilter)?.title,more:rows.length>20,rows:rows.slice(0,20).map(row=>({...row,title:stories.find(s=>s.id===row.story)?.title ?? row.story}))};
+}
+
+export function deleteStoryRecord(db:DatabaseSync, admin:boolean, params:URLSearchParams) {
+  if(!admin) reject(403,"需要管理员权限");
+  const run=params.get("run"), revision=params.get("revision");
+  if(!run || !revision) reject(400,"请选择具体的对话记录");
+  const removed=db.prepare("DELETE FROM story_runs WHERE runId=? AND revision=? RETURNING owner,story,runId").get(run,revision);
+  if(!removed) {
+    if(db.prepare("SELECT 1 FROM story_runs WHERE runId=?").get(run)) reject(409,"这局又有了新进度，请刷新查看后再删除。");
+    reject(404,"这局记录已经删除，请返回列表。");
+  }
+  return removed;
 }
