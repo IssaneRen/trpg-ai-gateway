@@ -22,6 +22,7 @@ export interface ChatResponse {
 }
 
 export interface ProviderChatRequest {
+  effectKeys?:readonly string[];
   onTextDelta?:(delta:string)=>void;
   signal?: AbortSignal;
   privateContent?: boolean;

@@ -1,11 +1,12 @@
 import {DatabaseSync} from "node:sqlite";
 import {expect,test,vi} from "vitest";
-import {applyRating,initialValues,replyEffects} from "./ratings.js";
+import {applyRating,replyEffects} from "./ratings.js";
 import {insertRun} from "./runs.js";
 import {storyRecords} from "./records.js";
 import {StoryGame} from "./game.js";
 import {storyProviders} from "./providers.js";
 
+const initialValues={bond:50,risk:25,resource:60};
 const effects={bond:2,risk:-1,resource:-2,reason:"主动向搭档交代情况换来信任，核对事项用掉时间并降低了风险。"};
 function setup(points=1, trigger="", env:NodeJS.ProcessEnv={}) {
   const db=new DatabaseSync(":memory:");
@@ -310,4 +311,42 @@ test("已出字后触发结局，同一作者流式接写并保留本轮正文",
   expect(calls).toBe(2);expect(s.chat).not.toHaveBeenCalled();
   expect(parts.join("")).toBe("门开了。\n\n你走了出去。");
   expect(s.story().turns[0].text).toBe(parts.join(""));
+});
+
+test("每本的维度 JSON 同步进入判分、续局、重写及历史快照",async()=>{
+  const s=setup();
+  const base={story:"affair",stepLimit:3,softAt:80};
+  const dimension=(key:string,initial:number)=>({key,label:key+"名称",initial,meaning:key+"代表的后果",scale:"兑现承诺加2，失约减2"});
+  const two=[dimension("credit",33),dimension("cash",15)];
+  const four=[{...two[0],initial:85,label:"新名称"},dimension("time",20),dimension("room",60),dimension("proof",10)];
+  const result=(keys:string[])=>({content:JSON.stringify({text:"她收起账单。",choices:["进门","结账","打电话"],progress:1,consequences:0,closure:0,trigger:"",
+    effects:{...Object.fromEntries(keys.map(k=>[k,2])),reason:"她兑现了先前的约定。"}})});
+  s.game.setRules({...base,dimensions:two},"kp");
+  expect(s.story().values).toEqual({credit:33,cash:15});
+  s.chat.mockResolvedValueOnce(result(two.map(d=>d.key)));
+  await s.play();
+  const first=s.story().turns[0];
+  expect(first.rating?.values).toEqual({credit:35,cash:17});
+  expect(s.chat.mock.lastCall![0].messages[0].content).toContain(two[0].meaning);
+  expect(s.chat.mock.lastCall![0].messages[0].content).toContain(two[0].scale);
+  expect(s.chat.mock.lastCall![0].messages[0].content).toContain("两个人说话要听得出分别");
+  for(const invalid of [[two[0],two[0]],[{...two[0],initial:101}],[{...two[0],key:"constructor"}],[]]){
+    expect(()=>s.game.setRules({...base,stepLimit:1,dimensions:invalid},"kp")).toThrow();
+    expect(s.game.settings("affair")).toMatchObject({stepLimit:3,dimensions:two});
+  }
+  s.game.setRules({...base,dimensions:four},"kp");
+  expect(s.story().values).toEqual({credit:35,time:20,room:60,proof:10});
+  expect(s.story().turns[0]).toEqual(first);
+  const ids=four.map(d=>d.key);
+  s.chat.mockResolvedValueOnce(result(ids));
+  await s.play({regenerate:1,runId:s.story().runId});
+  expect(s.story().values).toEqual({credit:35,time:22,room:62,proof:12});
+  expect(s.story().turns[0].rating?.labels?.credit).toBe("新名称");
+  s.chat.mockResolvedValueOnce(result(ids));
+  await s.play({finish:true});
+  expect(s.chat.mock.lastCall![0].effectKeys).toEqual(ids);
+  expect(s.chat.mock.lastCall![0].messages[0].content).toContain(four[3].meaning);
+  expect(s.story().turns[1].rating?.values.proof).toBe(14);
+  await s.play({restart:true});
+  expect(s.story().values.credit).toBe(85);
 });

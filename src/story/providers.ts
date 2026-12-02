@@ -9,14 +9,14 @@ export type ModelOption = { id: string; label: string; model: string; client?: A
 
 // Both optional providers support the Responses API. The browser only sees the public catalog.
 function responsesClient(url: string, model: string, key: string): AiProvider {
-  return { async chat({messages,signal,onTextDelta}) {
+  return { async chat({messages,signal,onTextDelta,effectKeys=[]}) {
     const response = await fetch(url, {
       method: "POST", signal,
       headers: {authorization: "Bearer " + key, "content-type": "application/json"},
       body: JSON.stringify({model, ...(onTextDelta ? {stream:true} : {}), store:false, input:messages, text:{format:{type:"json_schema",
         name:"story_turn", strict:true, schema:{
           type:"object", additionalProperties:false, required:["text","choices","progress","consequences","closure","trigger","effects"],
-          properties:{text:{type:"string"},effects:effectsSchema, choices:{type:"array",items:{type:"string"}},
+          properties:{text:{type:"string"},effects:effectsSchema(effectKeys), choices:{type:"array",items:{type:"string"}},
             progress:{type:"integer"}, consequences:{type:"integer"}, closure:{type:"integer"}, trigger:{type:"string"}}
         }
       }}})
