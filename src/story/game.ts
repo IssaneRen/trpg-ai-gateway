@@ -108,7 +108,8 @@ export class StoryGame {
     return this.providers.map(({id,label,model,client})=>({id,label,model,enabled:!!client}));
   }
   catalog(owner:string, selectedStory?:string, runId?:string) {
-    return stories.map(({direction,...story})=>{
+    return stories.map(({id,title,genre,role,premise,opening,choices,redLine})=>{
+      const story={id,title,genre,role,premise,opening,choices,redLine};
       const count=Number(this.db.prepare("SELECT MAX(number) AS n FROM story_runs WHERE owner=? AND story=?").get(owner,story.id)?.n ?? 0);
       const selected=story.id===selectedStory && runId;
       const row=selected

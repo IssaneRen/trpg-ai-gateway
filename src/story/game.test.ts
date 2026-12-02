@@ -323,6 +323,9 @@ test("每本的维度 JSON 同步进入判分、续局、重写及历史快照",
     effects:{...Object.fromEntries(keys.map(k=>[k,2])),reason:"她兑现了先前的约定。"}})});
   s.game.setRules({...base,dimensions:two},"kp");
   expect(s.story().values).toEqual({credit:33,cash:15});
+  expect(s.story()).not.toHaveProperty("dimensions");
+  expect(s.story()).not.toHaveProperty("direction");
+  expect(JSON.stringify(s.story())).not.toContain(two[0].scale);
   s.chat.mockResolvedValueOnce(result(two.map(d=>d.key)));
   await s.play();
   const first=s.story().turns[0];

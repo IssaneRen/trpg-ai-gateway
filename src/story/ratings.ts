@@ -1,4 +1,4 @@
-import defaults from "./rating-dimensions.json" with { type:"json" };
+import {stories} from "./stories.js";
 import type {DatabaseSync} from "node:sqlite";
 import {reject} from "../auth/accounts.js";
 
@@ -6,7 +6,7 @@ export type Values=Record<string,number>;
 export type Rating={values:Values; delta:Values; labels?:Record<string,string>; reason:string; retrospective:boolean};
 export type Dimension={key:string;label:string;meaning:string;scale:string;initial:number};
 const defaultDimensions:Record<string,Dimension[]>=Object.fromEntries(
-  Object.entries(defaults).map(([story,dimensions])=>[story,validatedDimensions(dimensions)])
+  stories.map(story=>[story.id,validatedDimensions(story.dimensions)])
 );
 
 // Original labels are retained for turns saved before label snapshots existed.
