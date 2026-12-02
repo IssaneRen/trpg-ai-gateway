@@ -16,7 +16,7 @@ if(!apiKey) throw Error("未配置网关密钥");
 const client=createOpenAiCompatibleProvider({apiKey,model:process.env.AI_MODEL,baseUrl:process.env.AI_BASE_URL});
 let updated=0;
 try {
-  for(const table of ["story_games","story_archives"]) {
+  for(const table of (db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='story_runs'").get() ? ["story_runs"] : ["story_games","story_archives"])) {
     if(!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(table)) continue;
     for(const row of db.prepare("SELECT * FROM "+table+" WHERE EXISTS (SELECT 1 FROM json_each(turns) WHERE json_type(value,'$.rating') IS NULL)").all()) {
       const turns=JSON.parse(row.turns), story=stories.find(s=>s.id===row.story);
@@ -41,7 +41,7 @@ try {
         }
         values=turn.rating.values; score=turn.score ?? score;
       }
-      const revision=table==="story_games" ? randomUUID() : row.revision;
+      const revision=table==="story_archives" ? row.revision : randomUUID();
       const result=db.prepare("UPDATE "+table+" SET turns=?,revision=? WHERE owner=? AND story=? AND revision=? AND turns=?")
         .run(JSON.stringify(turns),revision,row.owner,row.story,row.revision,row.turns);
       if(!result.changes) throw Error("存档正在更新，请重新运行补评");

@@ -69,7 +69,15 @@ export class AuditLog {
   identify(id:number,account:string) {
     this.db.prepare("UPDATE records SET account=? WHERE id=?").run(account,id);
   }
-  attachStory(id:number,account:string,story:string,title:string,action:string) {
+  existingStorySession(account:string,story:string) {
+    const row=this.db.prepare("SELECT session FROM story_sessions WHERE account=? AND story=?").get(account,story);
+    return row ? String(row.session) : undefined;
+  }
+  attachStory(id:number,account:string,story:string,title:string,action:string,runId?:string) {
+    if(runId) {
+      this.db.prepare("UPDATE records SET session=?,label=?,action=? WHERE id=?").run(runId,title,action,id);
+      return;
+    }
     this.db.prepare("INSERT OR IGNORE INTO story_sessions VALUES(?,?,?)").run(account,story,randomUUID());
     this.db.prepare("UPDATE records SET session=(SELECT session FROM story_sessions WHERE account=? AND story=?),label=?,action=? WHERE id=?")
       .run(account,story,title,action,id);

@@ -4,6 +4,7 @@ import { reject } from "../auth/accounts.js";
 import type { AiProvider, ChatMessage } from "../types.js";
 import type { ModelOption, StoryProviders } from "./providers.js";
 import { applyRating, initialValues, labels, ratingPrompt, replyEffects, standardRules, validRules, type Rating } from "./ratings.js";
+import { initializeRuns,insertRun } from "./runs.js";
 import { stories } from "./stories.js";
 
 export type Score = { progress:number; consequences:number; closure:number };
@@ -51,9 +52,9 @@ function chapter(previous:Score, round:number, result:StoryReply, previousValues
 
 export class StoryGame {
   private busy = new Set<string>();
-  constructor(private db:DatabaseSync, private providers:StoryProviders, private env=process.env) {
-    db.exec("CREATE TABLE IF NOT EXISTS story_games (owner TEXT, story TEXT, revision TEXT NOT NULL, turns TEXT NOT NULL, PRIMARY KEY(owner,story))");
-    db.exec("CREATE TABLE IF NOT EXISTS story_archives (owner TEXT NOT NULL, story TEXT NOT NULL, revision TEXT PRIMARY KEY, turns TEXT NOT NULL); CREATE INDEX IF NOT EXISTS story_archives_owner ON story_archives(owner)");
+  constructor(private db:DatabaseSync, private providers:StoryProviders, private env=process.env,
+    legacySession?:(owner:string,story:string)=>string|undefined) {
+    initializeRuns(db,legacySession);
     db.exec("CREATE TABLE IF NOT EXISTS story_rating_rules(story TEXT PRIMARY KEY,stepLimit INTEGER NOT NULL,softAt INTEGER NOT NULL,actor TEXT NOT NULL,updated TEXT NOT NULL)");
   }
   rules(story:string) {
@@ -77,29 +78,43 @@ export class StoryGame {
   options() {
     return this.providers.map(({id,label,model,client})=>({id,label,model,enabled:!!client}));
   }
-  catalog(owner:string) {
+  catalog(owner:string, selectedStory?:string, runId?:string) {
     return stories.map(({direction,...story})=>{
-      const row=this.db.prepare("SELECT revision, turns FROM story_games WHERE owner=? AND story=?").get(owner,story.id);
+      const count=Number(this.db.prepare("SELECT MAX(number) AS n FROM story_runs WHERE owner=? AND story=?").get(owner,story.id)?.n ?? 0);
+      const selected=story.id===selectedStory && runId;
+      const row=selected
+        ? this.db.prepare("SELECT * FROM story_runs WHERE owner=? AND story=? AND runId=?").get(owner,story.id,runId!)
+        : this.db.prepare("SELECT * FROM story_runs WHERE owner=? AND story=? ORDER BY number DESC LIMIT 1").get(owner,story.id);
+      if(selected && !row) reject(404,"这局游戏不存在或不属于当前账号");
       const turns:Turn[]=JSON.parse(String(row?.turns ?? "[]"));
       const last=turns.at(-1);
       const route=this.order(story.id);
       // Before routes existed, DeepSeek was the default for every story.
       const saved=last?.preference ?? (last?.provider==="deepseek" ? "" : last?.provider);
-      return {...story,limit,rules:this.rules(story.id),labels:labels(story.id),values:last?.rating?.values ?? initialValues,revision:String(row?.revision ?? ""),turns,score:last?.score ?? initial,
+      return {...story,runId:row ? String(row.runId) : null,number:Number(row?.number ?? 0),runCount:count,limit,rules:this.rules(story.id),labels:labels(story.id),values:last?.rating?.values ?? initialValues,revision:String(row?.revision ?? ""),turns,score:last?.score ?? initial,
         ending:last?.ending ?? "",provider:route.find(p=>p.id===saved)?.id ?? route[0].id};
     });
   }
-  async play(owner:string,body:Record<string,unknown>,checkSession:()=>void) {
+  async play(owner:string,body:Record<string,unknown>,checkSession:()=>void, attachRun?:(id:string)=>void) {
     if(this.busy.has(owner)) reject(409,"上一回合正在写作，请稍候。");
-    const story=this.catalog(owner).find(item=>item.id===body.story);
+    if(body.runId!=null && (typeof body.runId!=="string" || !body.runId)) reject(400,"游戏编号无效");
+    const story=this.catalog(owner,String(body.story),body.runId as string|undefined).find(item=>item.id===body.story);
     if(!story) reject(404,"剧本不存在");
+    const fresh=body.restart===true;
+    if(fresh && body.requestId!=null && (typeof body.requestId!=="string" || !/^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/i.test(body.requestId))) reject(400,"开局请求编号无效");
+    const requestId=fresh && typeof body.requestId==="string" ? body.requestId : null;
+    const priorStart=()=>requestId ? this.db.prepare("SELECT runId FROM story_runs WHERE owner=? AND story=? AND requestId=?").get(owner,story.id,requestId) : undefined;
+    const existing=priorStart();
+    if(existing) {
+      const id=String(existing.runId);
+      checkSession();attachRun?.(id);return this.catalog(owner,story.id,id);
+    }
+    let target=fresh ? randomUUID() : story.runId ?? randomUUID();
     if(story.revision!==body.revision) reject(409,"进度已在另一页面更新，请刷新。");
+    if(!fresh) attachRun?.(target);
     this.busy.add(owner);
     try {
-      if(body.restart===true) {
-        if(!story.ending) reject(409,"本局尚未完结。");
-        story.turns=[];
-      } else {
+      if(!fresh) {
         if(story.ending || story.turns.length>=limit) reject(409,"本局已完结。");
         const finish=body.finish===true;
         const action=finish ? "在这里为故事收尾" : body.action;
@@ -161,14 +176,21 @@ export class StoryGame {
       const revision=randomUUID();
       this.db.exec("BEGIN IMMEDIATE");
       try {
-        if(body.restart===true) this.db.prepare("INSERT INTO story_archives SELECT owner,story,revision,turns FROM story_games WHERE owner=? AND story=? AND revision=?")
-          .run(owner,story.id,story.revision);
-        const update=this.db.prepare("INSERT INTO story_games VALUES (?,?,?,?) ON CONFLICT(owner,story) DO UPDATE SET revision=excluded.revision, turns=excluded.turns WHERE revision=?")
-          .run(owner,story.id,revision,JSON.stringify(story.turns),story.revision);
-        if(!update.changes) reject(409,"进度已改变，请刷新。");
+        const updated=new Date().toISOString();
+        if(fresh || !story.runId) {
+          if(!fresh && this.db.prepare("SELECT 1 FROM story_runs WHERE owner=? AND story=?").get(owner,story.id)) reject(409,"已在另一页面开局，请刷新。");
+          const duplicate=priorStart();
+          if(duplicate) target=String(duplicate.runId);
+          else insertRun(this.db,owner,story.id,target,revision,fresh ? "[]" : JSON.stringify(story.turns),updated,null,requestId);
+        } else {
+          const update=this.db.prepare("UPDATE story_runs SET revision=?,turns=?,updated=? WHERE owner=? AND story=? AND runId=? AND revision=?")
+            .run(revision,JSON.stringify(story.turns),updated,owner,story.id,target,story.revision);
+          if(!update.changes) reject(409,"进度已改变，请刷新。");
+        }
         this.db.exec("COMMIT");
       } catch(error) {this.db.exec("ROLLBACK");throw error;}
-      return this.catalog(owner);
+      if(fresh) attachRun?.(target);
+      return this.catalog(owner,story.id,target);
     } finally { this.busy.delete(owner); }
   }
 }

@@ -1,6 +1,7 @@
 import {DatabaseSync} from "node:sqlite";
 import {expect,test,vi} from "vitest";
 import {applyRating,initialValues,replyEffects} from "./ratings.js";
+import {insertRun} from "./runs.js";
 import {storyRecords} from "./records.js";
 import {StoryGame} from "./game.js";
 import {storyProviders} from "./providers.js";
@@ -15,7 +16,7 @@ function setup(points=1, trigger="", env:NodeJS.ProcessEnv={}) {
   const story=()=>game.catalog("a")[0];
   const play=(fields:Record<string,unknown>={})=>game.play("a",{story:story().id,revision:story().revision,action:"继续",...fields},()=>{});
   function seed(n:number) {
-    db.prepare("INSERT INTO story_games VALUES(?,?,?,?)").run("a",story().id,"old",JSON.stringify(Array.from({length:n},()=>({action:"旧行动",text:"旧章节",choices:[]}))));
+    insertRun(db,"a",story().id,"test-run","old",JSON.stringify(Array.from({length:n},()=>({action:"旧行动",text:"旧章节",choices:[]}))),null);
   }
   return {db,game,chat,story,play,seed,providers};
 }
@@ -134,7 +135,7 @@ test("已有默认 DS 存档采用新的剧本首选，并保留以前手选的�
   const s=setup(1,"",{STORY_ROUTE:"grok,deepseek"});
   s.providers.find(p=>p.id==="grok")!.client={chat:s.chat};
   for(const [id,provider,expected] of [["affair","deepseek","grok"],["stream","grok","grok"]]){
-    s.db.prepare("INSERT INTO story_games VALUES(?,?,?,?)").run("a",id,"old",JSON.stringify([{action:"旧行动",text:"旧章节",choices:[],provider}]));
+    insertRun(s.db,"a",id,id,"old",JSON.stringify([{action:"旧行动",text:"旧章节",choices:[],provider}]),null);
     expect(s.game.catalog("a").find(game=>game.id===id)?.provider).toBe(expected);
   }
 });
@@ -192,4 +193,43 @@ test.each(["cursor","cursor/grok-4.7"])("Cursor 首选 %s 有独立等待时间�
     expect(s.story().turns).toHaveLength(1);
     expect(s.story().turns[0].provider).toBe("deepseek");
   } finally {timeout.mockRestore();}
+});
+
+test("进行中重开、重复提交、独立选择旧局、越权和版本冲突",async()=>{
+  const s=setup();
+  expect(s.story()).toMatchObject({runCount:0,runId:null});
+  const logs:string[]=[];
+  await s.play({action:"只属于第一局的事"});
+  const first=s.story();
+  const start={story:first.id,runId:first.runId,revision:first.revision,restart:true,requestId:crypto.randomUUID()};
+  await s.game.play("a",start,()=>{},id=>logs.push(id));
+  const second=s.story();
+  await s.game.play("a",start,()=>{},id=>logs.push(id));
+  expect(logs).toEqual([second.runId,second.runId]);
+  expect(second).toMatchObject({number:2,runCount:2,turns:[],values:initialValues});
+  expect(second.runId).not.toBe(first.runId);
+  expect(s.chat).toHaveBeenCalledTimes(1);
+  await s.play({runId:second.runId,action:"第二条路"});
+  expect(s.chat.mock.lastCall![0].messages[1].content).not.toContain("只属于第一局的事");
+  const result=(await s.play({runId:first.runId,revision:first.revision}))[0];
+  expect(result).toMatchObject({runId:first.runId,number:1,runCount:2});
+  expect(result.turns).toHaveLength(2);
+  expect(s.chat.mock.lastCall![0].messages[1].content).not.toContain("第二条路");
+  expect(s.story().turns).toHaveLength(1);
+  await expect(s.play({runId:first.runId,revision:first.revision})).rejects.toMatchObject({statusCode:409});
+  expect(()=>s.game.catalog("b",first.id,first.runId!)).toThrow();
+  await expect(s.game.play("b",{story:first.id,runId:first.runId,revision:result.revision,action:"继续"},()=>{})).rejects.toMatchObject({statusCode:404});
+  expect(s.game.catalog("a")[1].runCount).toBe(0);
+  expect(storyRecords(s.db,"a",false,new URLSearchParams("run="+first.runId))).toMatchObject({runId:first.runId,number:1});
+});
+
+test("旧当前局和历史归档只迁移一次，原版本链接与管理日志会话保留",()=>{
+  const db=new DatabaseSync(":memory:");
+  db.exec("CREATE TABLE story_games(owner,story,revision,turns); CREATE TABLE story_archives(owner,story,revision,turns)");
+  const turns=JSON.stringify([{action:"原行动",text:"原正文",choices:[]}]);
+  for(const t of ["story_games","story_archives"]) db.prepare("INSERT INTO "+t+" VALUES(?,?,?,?)").run("a","stream",t,turns);
+  const make=()=>new StoryGame(db,storyProviders({chat:vi.fn()},"ds",{}),{},()=>"legacy-session");
+  make();const story=make().catalog("a").find(s=>s.id==="stream")!;
+  expect(story).toMatchObject({number:2,runCount:2,runId:"legacy-session",turns:JSON.parse(turns)});
+  expect(storyRecords(db,"a",false,new URLSearchParams("revision=story_archives"))).toMatchObject({number:1,turns:JSON.parse(turns)});
 });

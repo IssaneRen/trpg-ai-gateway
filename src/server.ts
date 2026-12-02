@@ -477,7 +477,7 @@ export function createApp(config: RuntimeConfig = loadRuntimeConfig(), options: 
           for (const author of authors) if (author.client && author.id !== "deepseek") {
             author.client = auditedProvider(author.client,author.id,author.model);
           }
-          storyGame = new (await import("./story/game.js")).StoryGame(db.db, authors);
+          storyGame = new (await import("./story/game.js")).StoryGame(db.db, authors, process.env,(account,story)=>getAudit().existingStorySession(account,story));
         }
         response.setHeader("Cache-Control", "private, no-store");
         if(url.pathname==="/api/story/rules") {
@@ -506,8 +506,11 @@ export function createApp(config: RuntimeConfig = loadRuntimeConfig(), options: 
         let games;
         if (request.method === "GET") {
           const script = stories.find(item=>item.id===url.searchParams.get("story"));
-          if (script) getAudit().attachStory(record!,owner,script.id,script.title,"打开剧本");
-          games = storyGame.catalog(owner);
+          const run=url.searchParams.get("run") || undefined;
+          if(run && !script) reject(400,"请选择这局游戏所属的剧本");
+          games = storyGame.catalog(owner,script?.id,run);
+          const opened=script && games.find(game=>game.id===script.id);
+          if(opened?.runId) getAudit().attachStory(record!,owner,opened.id,opened.title,"打开剧本",opened.runId);
         }
         else if (request.method === "POST") {
           const checkSession = () => {
@@ -520,10 +523,10 @@ export function createApp(config: RuntimeConfig = loadRuntimeConfig(), options: 
           catch { reject(400, "行动格式错误"); }
           if (!body || typeof body !== "object" || Array.isArray(body)) reject(400, "行动格式错误");
           const script = stories.find(item=>item.id===body.story);
-          if (script) getAudit().attachStory(record!,owner,script.id,script.title,
-            body.restart===true ? "重新开局" : body.finish===true ? "主动结局" : "提交行动");
-          games = await withCalls(() => storyGame!.play(owner, body, checkSession));
-          if (script && body.restart===true) getAudit().newRun(owner,script.id);
+          games = await withCalls(() => storyGame!.play(owner,body,checkSession,runId=>{
+            if(script) getAudit().attachStory(record!,owner,script.id,script.title,
+              body.restart===true ? "新开一局" : body.finish===true ? "主动结局" : "提交行动",runId);
+          }));
         } else reject(405, "不支持的操作");
         writeJson(response, 200, {owner,games,providers:storyGame.options()}, corsHeaders);
         return;
