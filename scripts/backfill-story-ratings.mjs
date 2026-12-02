@@ -3,7 +3,7 @@ import { DatabaseSync } from "node:sqlite";
 import { randomUUID } from "node:crypto";
 import { createOpenAiCompatibleProvider } from "../dist/ai/openai-compatible.js";
 import { addPoints } from "../dist/story/game.js";
-import { labels, initialValues, applyRating, ratingPrompt } from "../dist/story/ratings.js";
+import { labels, initialValues, applyRating, replyEffects, ratingPrompt } from "../dist/story/ratings.js";
 import { stories } from "../dist/story/stories.js";
 import { existsSync } from "node:fs";
 
@@ -30,7 +30,7 @@ try {
             try {
               const response=await client.chat({messages,signal:AbortSignal.timeout(50000),jsonResponse:true,privateContent:true});
               const data=JSON.parse(response.content);
-              const rating=applyRating(values,data.effects,true);
+              const rating=applyRating(values,replyEffects(data),true);
               turn.score ??=addPoints(score,data);
               turn.rating=rating;
               break;

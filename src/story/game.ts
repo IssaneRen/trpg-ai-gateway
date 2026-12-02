@@ -3,7 +3,7 @@ import type { DatabaseSync } from "node:sqlite";
 import { reject } from "../auth/accounts.js";
 import type { AiProvider, ChatMessage } from "../types.js";
 import type { ModelOption, StoryProviders } from "./providers.js";
-import { applyRating, initialValues, labels, ratingPrompt, standardRules, validRules, type Rating } from "./ratings.js";
+import { applyRating, initialValues, labels, ratingPrompt, replyEffects, standardRules, validRules, type Rating } from "./ratings.js";
 import { stories } from "./stories.js";
 
 export type Score = { progress:number; consequences:number; closure:number };
@@ -42,7 +42,7 @@ function chapter(previous:Score, round:number, result:StoryReply, previousValues
   else if(round>=30 && score.progress+score.consequences+score.closure>=80) ending="剧情成熟度达到 80 分";
   if(!ending && !choices.length) reject(502,"模型未生成可选行动，请重试。");
   if(!ending && new Set(choices.map((choice:string)=>choice.trim())).size!==3) reject(502,"需要三个不同的行动选项");
-  return {score,text,choices,ending,rating:applyRating(previousValues,result.effects,false,rules)};
+  return {score,text,choices,ending,rating:applyRating(previousValues,replyEffects(result),false,rules)};
 }
 
 export class StoryGame {
@@ -145,7 +145,7 @@ export class StoryGame {
           checkSession();
           const finale=await write(ds,route.find(option=>option.id==="deepseek-backup"),[{role:"system",content:system+
             " 现在写终章。承接本轮后果，具体交代人物、目标和未了事项。返回含text和effects的JSON对象，不再给选项。按最终呈现的全回合剧情相对回合开始时的状态评分。"+ratingPrompt},
-            {role:"user",content:JSON.stringify({...context,本轮后果:text,收尾原因:ending,评分:score})}],result=>({text:result.text.trim(),rating:applyRating(story.values,result.effects,false,story.rules)}),"DeepSeek 暂时无法写结局，进度已保留，请稍后重试。");
+            {role:"user",content:JSON.stringify({...context,本轮后果:text,收尾原因:ending,评分:score})}],result=>({text:result.text.trim(),rating:applyRating(story.values,replyEffects(result),false,story.rules)}),"DeepSeek 暂时无法写结局，进度已保留，请稍后重试。");
           ({text,rating}=finale.value);
           author=finale.author;
           choices=[];

@@ -1,6 +1,6 @@
 import {DatabaseSync} from "node:sqlite";
 import {expect,test,vi} from "vitest";
-import {applyRating,initialValues} from "./ratings.js";
+import {applyRating,initialValues,replyEffects} from "./ratings.js";
 import {storyRecords} from "./records.js";
 import {StoryGame} from "./game.js";
 import {storyProviders} from "./providers.js";
@@ -160,6 +160,7 @@ test("逐回合保留正负变化、原因和继承状态；管理规则只影�
   expect(s.story().turns[0].rating).toEqual(last.rating);
   expect(JSON.parse(s.chat.mock.lastCall![0].messages[1].content).当前状态).toEqual(last.rating!.values);
   expect(()=>s.game.setRules({story:"affair",stepLimit:9,softAt:80},"kp")).toThrow();
+  expect(replyEffects({effects:{bond:2,risk:-1,resource:-2},reason:effects.reason})).toEqual(effects);
   const extremes=applyRating({bond:99,risk:18,resource:50},{...effects,bond:4,risk:-3});
   expect(extremes.values).toEqual({bond:100,risk:16,resource:48});
   expect(()=>applyRating(initialValues,{...effects,bond:6})).toThrow();
