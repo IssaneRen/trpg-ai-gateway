@@ -12,19 +12,20 @@ export type Score = { progress:number; consequences:number; closure:number };
 export type Turn = { at?:string; rating?:Rating; action:string; text:string; choices:string[]; score?:Score; ending?:string; provider?:string; preference?:string };
 const initial: Score = {progress:0, consequences:0, closure:0};
 const limit = 50;
-const narrativeIdleMs = 30_000;
+const firstNarrativeMs = 60_000;
 type EnabledModel = ModelOption & {client:AiProvider};
 type StoryReply = Record<string, unknown> & {text:string};
 
-async function generate(client: AiProvider, messages: ChatMessage[], preview?:StoryPreview, disconnect?:AbortSignal):Promise<StoryReply> {
+async function generate(client: AiProvider, messages: ChatMessage[], preview?:StoryPreview, disconnect?:AbortSignal, alreadyWriting=false):Promise<StoryReply> {
   const idle = new AbortController();
   const signal = disconnect ? AbortSignal.any([idle.signal,disconnect]) : idle.signal;
-  const timer = setTimeout(()=>idle.abort(new DOMException("正文输出超时","TimeoutError")),narrativeIdleMs);
+  const expire=()=>idle.abort(new DOMException("正文输出超时","TimeoutError"));
+  const timer=alreadyWriting ? undefined : setTimeout(expire,firstNarrativeMs);
   try {
     signal.throwIfAborted();
     const onTextDelta = previewText(event=>{
       if(signal.aborted)return;
-      if(event.type==="delta" && event.text.trim())timer.refresh();
+      if(event.type==="delta" && event.text.trim())clearTimeout(timer);
       preview?.(event);
     });
     const reply=await client.chat({messages,signal,onTextDelta,privateContent:true,jsonResponse:true});
@@ -114,6 +115,9 @@ export class StoryGame {
     const story=this.catalog(owner,String(body.story),body.runId as string|undefined).find(item=>item.id===body.story);
     if(!story) reject(404,"剧本不存在");
     const fresh=body.restart===true;
+    const round=body.regenerate;
+    if(round!==undefined && (fresh || !story.runId || body.runId!==story.runId || typeof round!=="number" || !Number.isInteger(round) || round<1 || round!==story.turns.length))reject(400,"只能重新生成本局的当前回合");
+    const rewrite=typeof round==="number" ? story.turns[round-1] : undefined;
     if(fresh && body.requestId!=null && (typeof body.requestId!=="string" || !/^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/i.test(body.requestId))) reject(400,"开局请求编号无效");
     const requestId=fresh && typeof body.requestId==="string" ? body.requestId : null;
     const priorStart=()=>requestId ? this.db.prepare("SELECT runId FROM story_runs WHERE owner=? AND story=? AND requestId=?").get(owner,story.id,requestId) : undefined;
@@ -124,13 +128,20 @@ export class StoryGame {
     }
     let target=fresh ? randomUUID() : story.runId ?? randomUUID();
     if(story.revision!==body.revision) reject(409,"进度已在另一页面更新，请刷新。");
-    if(!fresh) attachRun?.(target);
+    if(!fresh) attachRun?.(story.runId ?? target);
+    if(rewrite && typeof round==="number"){
+      story.turns=story.turns.slice(0,round-1);
+      const previous=story.turns.at(-1);
+      story.score=previous?.score ?? initial;
+      story.values=previous?.rating?.values ?? initialValues;
+      story.ending=previous?.ending ?? "";
+    }
     this.busy.add(owner);
     try {
       if(!fresh) {
-        if(story.ending || story.turns.length>=limit) reject(409,"本局已完结。");
-        const finish=body.finish===true;
-        const action=finish ? "在这里为故事收尾" : body.action;
+        if(!rewrite && (story.ending || story.turns.length>=limit)) reject(409,"本局已完结。");
+        const finish=rewrite ? rewrite.ending==="玩家主动收尾" : body.finish===true;
+        const action=finish ? "在这里为故事收尾" : rewrite?.action ?? body.action;
         if(typeof action!=="string" || !action.trim() || action.length>360) reject(400,"请输入 1 至 360 字的行动。");
         const route=this.order(story.id);
         const ds=route.find(option=>option.id==="deepseek")!;
@@ -138,16 +149,24 @@ export class StoryGame {
         if(!selected) reject(400,"所选提供商尚未配置，请选择已启用的模型。");
         const chapterBackup=finish ? undefined : route.find(option=>option.model!==selected.model);
         let retried=false;
+        let locked:EnabledModel | undefined;
         async function write<T>(primary:EnabledModel, backup:EnabledModel | undefined, messages:ChatMessage[],
           validate:(result:StoryReply)=>T, failure:string) {
           const attempt=async(author:EnabledModel)=>{
             disconnect?.throwIfAborted();
-            preview?.({type:"reset"});
-            return validate(await generate(author.client,messages,preview,disconnect));
+            const continuing=!!locked;
+            let separator=continuing;
+            if(!continuing)preview?.({type:"reset"});
+            return validate(await generate(author.client,messages,event=>{
+              if(event.type!=="delta")return;
+              if(event.text.trim())locked=author;
+              preview?.({type:"delta",text:(separator ? "\n\n" : "")+event.text});
+              separator=false;
+            },disconnect,continuing));
           };
           const canRetry=backup && !retried;
           try { return {value:await attempt(primary),author:primary.id}; }
-          catch { if(!canRetry) reject(502,failure); }
+          catch { if(locked)reject(502,"本回合生成中断，原进度已保留，可重新生成。"); if(!canRetry) reject(502,failure); }
           checkSession();
           retried=true;
           try { return {value:await attempt(backup),author:backup.id}; }
@@ -174,10 +193,12 @@ export class StoryGame {
         }
         if(ending) {
           checkSession();
-          const finale=await write(ds,route.find(option=>option.id==="deepseek-backup"),[{role:"system",content:system+
+          const chapterText=locked ? text : "";
+          const finale=await write(locked ?? ds,locked ? undefined : route.find(option=>option.id==="deepseek-backup"),[{role:"system",content:system+
             " 现在写终章。承接本轮后果，具体交代人物、目标和未了事项。返回含text和effects的JSON对象，不再给选项。按最终呈现的全回合剧情相对回合开始时的状态评分。"+ratingPrompt},
             {role:"user",content:JSON.stringify({...context,本轮后果:text,收尾原因:ending,评分:score})}],result=>({text:result.text.trim(),rating:applyRating(story.values,replyEffects(result),false,story.rules)}),"DeepSeek 暂时无法写结局，进度已保留，请稍后重试。");
           ({text,rating}=finale.value);
+          if(chapterText)text=chapterText+"\n\n"+text;
           author=finale.author;
           choices=[];
         }

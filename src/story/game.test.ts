@@ -181,27 +181,27 @@ test("重开保留已结束的局；玩家列表与详情都由登录账号限�
   expect(storyRecords(s.db,"kp",true,new URLSearchParams("scope=all&revision="+revision))).toMatchObject({owner:"a"});
 });
 
-test("第 27 秒开始出字，跨过第 30 秒继续同一作者并保存",async()=>{
+test("第 45 秒开始出字，跨过第 60 秒继续同一作者并保存",async()=>{
   vi.useFakeTimers();
   try {
     const s=setup();
     s.providers.find(p=>p.id==="cursor")!.client={chat:async r=>{
-      await new Promise(resolve=>setTimeout(resolve,27000));
+      await new Promise(resolve=>setTimeout(resolve,45000));
       r.onTextDelta?.('{"text":"风');
-      await new Promise(resolve=>setTimeout(resolve,24000));
+      await new Promise(resolve=>setTimeout(resolve,180000));
       r.onTextDelta?.('落了。"');
       r.signal!.throwIfAborted();
       return {content:JSON.stringify({text:"风落了。",choices:["走","等","问"],progress:1,consequences:1,closure:0,trigger:"",effects})};
     }};
     const play=s.play({provider:"cursor"});
-    await vi.advanceTimersByTimeAsync(51000);
+    await vi.advanceTimersByTimeAsync(225000);
     await play;
     expect(s.chat).not.toHaveBeenCalled();
     expect(s.story().turns).toMatchObject([{provider:"cursor",text:"风落了。"}]);
   } finally {vi.useRealTimers();}
 });
 
-test.each([false,true])("仅新增正文延长等待，停写 30 秒切换一次备用，已开始输出=%s",async started=>{
+test("首字超时前心跳和选项不延长等待",async()=>{
   vi.useFakeTimers();
   try {
     const s=setup();
@@ -214,13 +214,8 @@ test.each([false,true])("仅新增正文延长等待，停写 30 秒切换一次
     })};
     const play=s.play({provider:"cursor"});
     await vi.advanceTimersByTimeAsync(27000);
-    if(started) {
-      feed('{"text":"开');
-      await vi.advanceTimersByTimeAsync(27000);
-      feed('门');
-    }
-    feed(started ? '","choices":["观察' : '{"choices":["观察');
-    await vi.advanceTimersByTimeAsync(started ? 29999 : 2999);
+    feed('{"choices":["观察');
+    await vi.advanceTimersByTimeAsync(32999);
     feed('走廊');
     expect(signal.aborted).toBe(false);
     expect(s.chat).not.toHaveBeenCalled();
@@ -272,18 +267,47 @@ test("旧当前局和历史归档只迁移一次，原版本链接与管理日�
   expect(storyRecords(db,"a",false,new URLSearchParams("revision=story_archives"))).toMatchObject({number:1,turns:JSON.parse(turns)});
 });
 
-test("换作者清掉半段草稿，只保存通过校验的回合",async()=>{
+test("已出字后上游报错，保留草稿且不换作者或保存回合",async()=>{
   const s=setup();
   s.providers.find(p=>p.id==="grok")!.client={chat:async r=>{
     r.onTextDelta?.('{"text":"半句');throw Error();
   }};
-  s.chat.mockImplementationOnce(async r=>{
-    const full={text:"雨停了",choices:["走","等","留"],trigger:"",effects,progress:1,closure:0,consequences:1};
-    r.onTextDelta?.('{"text":"雨');r.onTextDelta?.('停了"');
-    return {content:JSON.stringify(full)};
-  });
   const events:unknown[]=[];
-  await s.game.play("a",{story:"affair",revision:"",action:"走",provider:"grok"},()=>{},undefined,e=>events.push(e));
-  expect(events).toEqual([{type:"reset"},{type:"delta",text:"半句"},{type:"reset"},{type:"delta",text:"雨"},{type:"delta",text:"停了"}]);
-  expect(s.story().turns).toHaveLength(1);expect(s.story().turns[0].text).toBe("雨停了");
+  await expect(s.game.play("a",{story:"affair",revision:"",action:"走",provider:"grok"},()=>{},undefined,e=>events.push(e))).rejects.toMatchObject({statusCode:502});
+  expect(events).toEqual([{type:"reset"},{type:"delta",text:"半句"}]);
+  expect(s.chat).not.toHaveBeenCalled();expect(s.story().turns).toHaveLength(0);
+});
+
+test("当前回合原位重写同一行动，分数从上轮起算，失败保留原结果且不能改历史回合",async()=>{
+  const s=setup();
+  await s.play({action:"查账"});await s.play({action:"问价"});const original=s.story();
+  const base={regenerate:2,runId:original.runId,revision:original.revision};
+  s.chat.mockRejectedValueOnce(Error("offline"));
+  await expect(s.play(base)).rejects.toThrow();
+  expect(s.story()).toEqual(original);
+  await expect(s.play({...base,regenerate:1})).rejects.toMatchObject({statusCode:400});
+  const previousReply=JSON.parse((await s.chat.mock.results[1].value).content);
+  s.chat.mockResolvedValueOnce({content:JSON.stringify({...previousReply,text:"你问出了新的价钱。"})});
+  const updated=(await s.play({...base,action:"伪造行动"}))[0];
+  expect(updated).toMatchObject({runId:original.runId,runCount:1,values:original.values,score:original.score});
+  expect(updated.turns).toHaveLength(2);
+  expect(updated.turns[0]).toEqual(original.turns[0]);
+  expect(updated.turns[1]).toMatchObject({action:"问价",text:"你问出了新的价钱。"});
+  expect(JSON.parse(s.chat.mock.lastCall![0].messages[1].content).历史).toHaveLength(1);
+  await expect(s.play(base)).rejects.toMatchObject({statusCode:409});
+});
+
+test("已出字后触发结局，同一作者流式接写并保留本轮正文",async()=>{
+  const s=setup();
+  let calls=0;
+  s.providers.find(p=>p.id==="grok")!.client={chat:async r=>{
+    const text=++calls===1 ? "门开了。" : "你走了出去。";
+    r.onTextDelta?.(JSON.stringify({text}));
+    return {content:JSON.stringify({text,effects,progress:1,consequences:1,closure:1,choices:[],trigger:"达成雷点"})};
+  }};
+  const parts:string[]=[];
+  await s.game.play("a",{story:"affair",revision:"",action:"走",provider:"grok"},()=>{},undefined,e=>{if(e.type==="delta")parts.push(e.text);});
+  expect(calls).toBe(2);expect(s.chat).not.toHaveBeenCalled();
+  expect(parts.join("")).toBe("门开了。\n\n你走了出去。");
+  expect(s.story().turns[0].text).toBe(parts.join(""));
 });

@@ -541,10 +541,17 @@ export function createApp(config: RuntimeConfig = loadRuntimeConfig(), options: 
             }
             response.write(JSON.stringify(event)+"\n");
           };
-          games = await withCalls(() => storyGame!.play(owner,body,checkLive,runId=>{
+          // Keep an open narrative stream alive across upstream pauses and reverse proxies.
+          const heartbeat=stream ? setInterval(()=>{
+            if(!response.headersSent || response.destroyed)return;
+            try {send({type:"ping"});}catch {disconnect.abort();response.end();}
+          },15000) : undefined;
+          try {
+            games = await withCalls(() => storyGame!.play(owner,body,checkLive,runId=>{
             if(script) getAudit().attachStory(record!,owner,script.id,script.title,
-              body.restart===true ? "新开一局" : body.finish===true ? "主动结局" : "提交行动",runId);
+              body.restart===true ? "新开一局" : body.regenerate!=null ? "重新生成第 "+body.regenerate+" 回合" : body.finish===true ? "主动结局" : "提交行动",runId);
           },stream ? send : undefined,stream ? disconnect.signal : undefined));
+          } finally {clearInterval(heartbeat);}
           const next=games.find(game=>game.id===body.story);
           if(next && !next.ending)storyGame.prepareAuthor(next.provider);
           if(stream) {
