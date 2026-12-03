@@ -1,0 +1,53 @@
+import {DatabaseSync} from "node:sqlite";
+import {afterEach, beforeEach, expect, it} from "vitest";
+import {ClocktowerQuiz} from "./quiz.js";
+
+const owner = {id:"a",name:"甲",admin:true};
+const reader = {id:"b",name:"乙",admin:false};
+let db: DatabaseSync, quiz: ClocktowerQuiz;
+const view = (actor:typeof owner, params:Record<string,string>) => quiz.read(actor,new URLSearchParams(params));
+const start = () => quiz.write(owner,{action:"start",paper:"a.json",previous:null}).id as string;
+beforeEach(() => {
+  db = new DatabaseSync(":memory:");
+  db.exec("CREATE TABLE accounts(id TEXT,nickname TEXT); INSERT INTO accounts VALUES ('a','甲'),('b','乙')");
+  quiz = new ClocktowerQuiz(db);
+  quiz.write(owner,{action:"import",source:"a.json",paper:{questions:[{type:"boolean",prompt:"判断"}]}});
+});
+afterEach(() => db.close());
+
+it("keeps only one draft and preserves the old draft on a failed replacement", () => {
+  const id = start();
+  expect(start).toThrow();
+  expect(() => quiz.write(owner,{action:"start",paper:"missing",previous:id,resolve:"discard"})).toThrow();
+  const save = {action:"answer",id,question:0,answer:[0]};
+  quiz.write(owner,save);
+  expect(quiz.write(owner,save)).toEqual({done:1});
+  expect(() => quiz.write(owner,{...save,answer:[1]})).toThrow();
+  const next = quiz.write(owner,{action:"start",paper:"a.json",previous:id,resolve:"submit"}).id;
+  expect(next).not.toBe(id);
+  expect(() => quiz.write(owner,{action:"start",paper:"a.json",previous:id,resolve:"discard"})).toThrow();
+  expect(view(owner,{view:"history"}).rows).toHaveLength(1);
+  expect(quiz.write(owner,{action:"submit",id})).toEqual({id});
+});
+it("isolates drafts, freezes answers and keeps one review with idempotent additions", () => {
+  const id = start();
+  expect(() => view(reader,{view:"run",id})).toThrow();
+  expect(() => quiz.write(reader,{action:"submit",id})).toThrow();
+  quiz.write(owner,{action:"submit",id});
+  expect(() => quiz.write(owner,{action:"answer",id,question:0,answer:[1]})).toThrow();
+  const mark = {action:"mark",id,question:0,verdict:"comment",note:"保留意见",key:"first"};
+  expect(() => quiz.write(owner,mark)).toThrow();
+  quiz.write(reader,mark);
+  quiz.write(reader,mark);
+  quiz.write(reader,{...mark,note:"追加意见",key:"second"});
+  expect(view(owner,{view:"run",id}).reviewers).toHaveLength(1);
+  expect(view(owner,{view:"review",id,reviewer:reader.id}).marks).toHaveLength(2);
+  expect(() => view({...reader,id:"c"},{view:"review",id,reviewer:reader.id})).toThrow();
+});
+it("rejects malformed or duplicate imports without modifying the original paper", () => {
+  const input = {action:"import",source:"a.json",paper:{questions:[{type:"short",prompt:"替换"}]}};
+  expect(() => quiz.write(owner,input)).toThrow();
+  expect(() => quiz.write(reader,{...input,source:"b.json"})).toThrow();
+  expect(() => quiz.write(owner,{...input,source:"b.json",paper:{questions:[{type:"choice",prompt:"题干"}]}})).toThrow();
+  expect(view(owner,{}).papers).toHaveLength(1);
+});

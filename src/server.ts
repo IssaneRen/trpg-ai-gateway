@@ -355,6 +355,7 @@ export function createApp(config: RuntimeConfig = loadRuntimeConfig(), options: 
   let opening: Promise<Accounts> | undefined;
   let accounts: Accounts | undefined;
   let fuTables: import("./writing/fu-table.js").FuTables | undefined;
+  let quiz: import("./clocktower/quiz.js").ClocktowerQuiz | undefined;
   let diary: ModuleDiary | undefined;
   let reading: ReadingCommunity | undefined;
   const accountStore = () =>
@@ -466,6 +467,28 @@ export function createApp(config: RuntimeConfig = loadRuntimeConfig(), options: 
           reject(403, "来源未授权");
         if (request.headers["sec-fetch-site"] === "cross-site")
           reject(403, "来源未授权");
+      }
+      if (url.pathname === "/api/clocktower" && request.method !== "OPTIONS") {
+        const db = await accountStore();
+        const identity = () => {
+          const user = db.current(sessionKey(request) || "");
+          if (!user) reject(401,"请先登录");
+          return {id:String(user.playerId), name:String(user.displayName), admin:user.role === "admin"};
+        };
+        const actor = identity();
+        const expected = request.headers["x-quiz-account"];
+        if (expected && actor.id !== expected) reject(403,"账号已变更");
+        quiz ??= new (await import("./clocktower/quiz.js")).ClocktowerQuiz(db.db);
+        let result;
+        if (request.method === "GET") result = quiz.read(actor,url.searchParams);
+        else if (request.method === "POST") {
+          if (request.headers["content-type"]?.split(";")[0] !== "application/json") reject(415,"需要 JSON");
+          const data = JSON.parse(Buffer.from(await readBoundedBody(request,1024 * 1024)).toString("utf8"));
+          if (identity().id !== request.headers["x-quiz-account"]) reject(403,"账号已变更");
+          result = quiz.write(actor,data);
+        } else reject(405,"请求方式不支持");
+        writeJson(response,200,result,corsHeaders);
+        return;
       }
       if (["/api/story","/api/story/records"].includes(url.pathname) && request.method !== "OPTIONS") {
         const db = await accountStore();
