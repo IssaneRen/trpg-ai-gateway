@@ -22,6 +22,8 @@ function question(input: unknown): Question {
     options: type === "boolean" ? ["正确", "错误"] : type === "choice" ? (options as unknown[]).map(v => field(v, 2000)) : []};
 }
 function answer(q: Question, value: unknown) {
+  // An explicitly skipped question occupies its position so subsequent answers keep their question numbers.
+  if (value === "") return "";
   if (q.type === "short" || q.type === "fill") return field(value);
   if (!Array.isArray(value) || !value.length || (!q.multiple && value.length !== 1)
       || new Set(value).size !== value.length || value.some(i => !Number.isInteger(i) || i < 0 || i >= q.options.length))
@@ -77,7 +79,8 @@ export class ClocktowerQuiz {
         const offset = Number(params.get("offset") ?? 0);
         if (!Number.isSafeInteger(offset) || offset < 0) reject(400, "页码无效");
         const rows = this.db.prepare(`SELECT r.id,r.owner,r.submitted,p.title,p.total,a.nickname AS author,
-          json_array_length(r.answers) AS done,(SELECT count(*) FROM quiz_reviews WHERE run=r.id) AS reviews,
+          (SELECT count(*) FROM json_each(r.answers) WHERE value <> '') AS done,
+          (SELECT count(*) FROM quiz_reviews WHERE run=r.id) AS reviews,
           EXISTS(SELECT 1 FROM quiz_reviews WHERE run=r.id AND reviewer=?) AS marked
           FROM quiz_runs r JOIN quiz_papers p ON p.id=r.paper JOIN accounts a ON a.id=r.owner
           WHERE r.submitted IS NOT NULL AND r.owner ${mine ? "=" : "!="} ?

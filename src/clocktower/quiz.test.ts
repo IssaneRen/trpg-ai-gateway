@@ -64,3 +64,18 @@ it("preserves optional reasoning with its answer for repeat requests, partial su
   quiz.write(owner,{action:"submit",id});
   expect(view(reader,{view:"run",id}).run).toMatchObject({thoughts:{0:"沿座次计数"}});
 });
+
+it("advances past a blank with a thought without counting it as an answered question", () => {
+  const paper = {questions:[{type:"short",prompt:"为什么？"},{type:"boolean",prompt:"判断"}]};
+  quiz.write(owner,{action:"import",source:"skip.json",paper});
+  const id = quiz.write(owner,{action:"start",paper:"skip.json",previous:null}).id as string;
+  const skip = {action:"answer",id,question:0,answer:"",thought:"只能确定前半段"};
+  quiz.write(owner,skip);
+  expect(quiz.write(owner,skip)).toEqual({done:1});
+  expect(view(owner,{}).active).toMatchObject({id,done:1});
+  quiz.write(owner,{action:"answer",id,question:1,answer:[0]});
+  quiz.write(owner,{action:"submit",id});
+  expect(view(owner,{view:"history"}).rows?.[0]).toMatchObject({done:1,total:2});
+  expect(view(reader,{view:"peers"}).rows?.[0]).toMatchObject({done:1,total:2});
+  expect(view(reader,{view:"run",id}).run).toMatchObject({answers:["",[0]],thoughts:{0:skip.thought}});
+});
