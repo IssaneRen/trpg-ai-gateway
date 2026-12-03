@@ -68,12 +68,13 @@ test("结局生成失败不消耗本回合",async()=>{
 test.each([["grok","api.x.ai"],["codex","api.openai.com"]])("通过 %s Responses 协议读取正文",async(id,host)=>{
   const fetchMock=vi.spyOn(globalThis,"fetch").mockResolvedValue(new Response(JSON.stringify({status:"completed",output:[{type:"reasoning"},{type:"message",content:[{type:"output_text",text:"{}"}]}]})));
   try {
-    const list=storyProviders({chat:vi.fn()},"ds",{XAI_API_KEY:"test-xai",OPENAI_API_KEY:"test-openai"});
+    const list=storyProviders({chat:vi.fn()},"ds",{XAI_API_KEY:"test-xai",OPENAI_API_KEY:"test-openai",STORY_OPENAI_PROXY_URL:"http://127.0.0.1:7890"});
     const s=new StoryGame(new DatabaseSync(":memory:"),list);
     expect(JSON.stringify(s.options())).not.toContain("test-");
     const response=await list.find(p=>p.id===id)!.client!.chat({messages:[{role:"user",content:"test"}]});
     expect(response.content).toBe("{}");
     const [url,init]=fetchMock.mock.calls[0];expect(new URL(String(url)).host).toBe(host);
+    expect(Boolean((init as {dispatcher?:unknown}).dispatcher)).toBe(id==="codex");
     expect(JSON.parse(String(init?.body))).toMatchObject({store:false,text:{format:{type:"json_schema",strict:true}}});
   } finally {fetchMock.mockRestore();}
 });

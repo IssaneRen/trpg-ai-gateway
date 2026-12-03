@@ -1,0 +1,111 @@
+#!/usr/bin/python3
+import fcntl
+import getpass
+import grp
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import time
+from urllib.parse import parse_qs, urlsplit
+
+CONFIG = Path("/etc/trpg-story-proxy/config.json")
+SOCKET = "/run/trpg-story-proxy/controller.sock"
+SERVICE = "story-proxy.service"
+
+
+def save(data):
+    with tempfile.NamedTemporaryFile(dir=CONFIG.parent, delete=False) as tmp:
+        tmp.write(data)
+        tmp.flush()
+        os.fchown(tmp.fileno(), 0, grp.getgrnam("trpg-story-proxy").gr_gid)
+        os.fchmod(tmp.fileno(), 0o640)
+    os.replace(tmp.name, CONFIG)
+
+
+def subscription_url(value):
+    parts = urlsplit(value)
+    if parts.scheme in ("clash", "clashmeta", "flclash"):
+        value = parse_qs(parts.query).get("url", [""])[0]
+        parts = urlsplit(value)
+    if not parts.hostname or not (parts.scheme == "https" or
+            (parts.scheme == "http" and parts.hostname in ("localhost", "127.0.0.1", "::1"))):
+        raise ValueError
+    return value
+
+
+def config(url):
+    check_url = "https://www.gstatic.com/generate_204"
+    return {
+        "mixed-port": 7890, "allow-lan": False, "bind-address": "127.0.0.1",
+        "mode": "rule", "log-level": "silent", "ipv6": False,
+        "external-controller-unix": SOCKET,
+        "proxy-providers": {"subscription": {
+            "type": "http", "url": url, "interval": 86400, "size-limit": 16 * 1024 * 1024,
+            "header": {"User-Agent": ["clash.meta"]},
+            "exclude-type": "direct|reject",
+            "health-check": {"enable": True, "url": check_url, "interval": 600}
+        }},
+        "proxy-groups": [{"name": "Subscription", "type": "url-test",
+                          "use": ["subscription"], "url": check_url, "interval": 600}],
+        "rules": ["MATCH,Subscription"]
+    }
+
+
+def node_count():
+    result = subprocess.run(["curl", "-fsS", "--max-time", "2", "--unix-socket", SOCKET,
+                             "http://localhost/providers/proxies/subscription"],
+                            capture_output=True)
+    if result.returncode:
+        return 0
+    return len(json.loads(result.stdout).get("proxies") or [])
+
+
+def main():
+    if os.geteuid():
+        sys.exit("请用 sudo story-proxy-subscription 运行。")
+    try:
+        url = subscription_url(getpass.getpass("粘贴 Clash 订阅链接，按回车（输入隐藏）：").strip())
+    except ValueError:
+        sys.exit("链接格式不对。请复制订阅地址，通常以 https:// 开头。")
+    with open(CONFIG.parent / ".update.lock", "a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        previous = CONFIG.read_bytes() if CONFIG.exists() else None
+        complete = False
+        try:
+            save(json.dumps(config(url)).encode())
+            subprocess.run(["systemctl", "restart", SERVICE], check=True)
+            print("正在读取节点…", flush=True)
+            for _ in range(45):
+                count = node_count()
+                if count:
+                    complete = True
+                    print(f"已载入 {count} 个节点，正在检查 OpenAI 接口…", flush=True)
+                    check = subprocess.run(["curl", "-s", "--noproxy", "", "--proxy",
+                                            "http://127.0.0.1:7890", "--max-time", "12",
+                                            "-o", "/dev/null", "-w", "%{http_code}",
+                                            "https://api.openai.com/v1/models"], capture_output=True)
+                    if check.stdout == b"401":
+                        print("代理已连到 OpenAI。现在可以回网站选择 Codex。")
+                    elif check.stdout == b"403":
+                        print("订阅已保存。OpenAI 返回 403，请核对服务地区和出口访问权限。")
+                    else:
+                        status = check.stdout.decode("ascii", errors="replace") or "000"
+                        print(f"订阅已保存。OpenAI 连通检查返回 {status}（000 表示没有 HTTP 响应）。")
+                    return
+                time.sleep(1)
+            sys.exit("没有读到节点。请检查订阅是否有效，或选择 Clash 格式再试。")
+        finally:
+            if not complete:
+                if previous is None:
+                    CONFIG.unlink(missing_ok=True)
+                    subprocess.run(["systemctl", "stop", SERVICE], check=True)
+                else:
+                    save(previous)
+                    subprocess.run(["systemctl", "restart", SERVICE], check=True)
+
+
+if __name__ == "__main__":
+    main()

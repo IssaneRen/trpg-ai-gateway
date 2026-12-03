@@ -18,6 +18,7 @@
     "@cursor/sdk": "1.5.3",
     "fflate": "^0.8.3",
     "gray-matter": "^4.0.3",
+    "undici": "^6.29.1",
     "yjs": "^13.6.33"
   },
   "devDependencies": {

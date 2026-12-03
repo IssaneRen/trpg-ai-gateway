@@ -1,3 +1,4 @@
+import { ProxyAgent, type Dispatcher } from "undici";
 import type { AiProvider } from "../types.js";
 
 import { streamCompletion } from "../ai/stream.js";
@@ -8,9 +9,10 @@ import { createOpenAiCompatibleProvider, type OpenAiCompatibleProviderConfig } f
 export type ModelOption = { id: string; label: string; model: string; client?: AiProvider; prepare?:()=>void };
 
 // Both optional providers support the Responses API. The browser only sees the public catalog.
-function responsesClient(url: string, model: string, key: string): AiProvider {
+function responsesClient(url: string, model: string, key: string, dispatcher?: Dispatcher): AiProvider {
   return { async chat({messages,signal,onTextDelta,effectKeys=[]}) {
-    const response = await fetch(url, {
+    const options: RequestInit & {dispatcher?: Dispatcher} = {
+      dispatcher,
       method: "POST", signal,
       headers: {authorization: "Bearer " + key, "content-type": "application/json"},
       body: JSON.stringify({model, ...(onTextDelta ? {stream:true} : {}), store:false, input:messages, text:{format:{type:"json_schema",
@@ -20,7 +22,8 @@ function responsesClient(url: string, model: string, key: string): AiProvider {
             progress:{type:"integer"}, consequences:{type:"integer"}, closure:{type:"integer"}, trigger:{type:"string"}}
         }
       }}})
-    });
+    };
+    const response = await fetch(url, options);
     if (!response.ok) throw new Error("提供商请求失败");
     if(onTextDelta)return streamCompletion(response,"responses",onTextDelta);
     const data = await response.json() as {status:string;output?:{type:string;content?:{type:string;text?:string}[]}[]};
@@ -33,11 +36,13 @@ function responsesClient(url: string, model: string, key: string): AiProvider {
 }
 
 export function storyProviders(deepseek: AiProvider, model: string, env = process.env, dsConfig?: OpenAiCompatibleProviderConfig): ModelOption[] {
-  const optional = (id:string, label:string, model:string, url:string, key?:string): ModelOption =>
-    ({id,label,model,client:key?.trim() ? responsesClient(url,model,key.trim()) : undefined});
+  const optional = (id:string, label:string, model:string, url:string, key?:string, dispatcher?:Dispatcher): ModelOption =>
+    ({id,label,model,client:key?.trim() ? responsesClient(url,model,key.trim(),dispatcher) : undefined});
   const cursorModels = [...new Set((env.STORY_CURSOR_MODELS || "").split(",").map(id=>id.trim()).filter(Boolean))];
   const cursorKey = env.CURSOR_API_KEY?.trim();
   const backup = env.STORY_DEEPSEEK_BACKUP_MODEL?.trim();
+  const proxyUrl = env.STORY_OPENAI_PROXY_URL?.trim();
+  const openAiProxy = proxyUrl && env.OPENAI_API_KEY?.trim() ? new ProxyAgent(proxyUrl) : undefined;
   return [
     {id:"deepseek",label:"DeepSeek",model,client:deepseek},
     ...(dsConfig && backup && backup!==model ? [{
@@ -50,7 +55,7 @@ export function storyProviders(deepseek: AiProvider, model: string, env = proces
       };
     }) : [{id:"cursor",label:"Cursor",model:""}]),
     optional("grok","Grok",env.STORY_GROK_MODEL || "grok-4.7","https://api.x.ai/v1/responses",env.XAI_API_KEY),
-    optional("codex","OpenAI Codex",env.STORY_CODEX_MODEL || "gpt-6.2-sol","https://api.openai.com/v1/responses",env.OPENAI_API_KEY)
+    optional("codex","OpenAI Codex",env.STORY_CODEX_MODEL || "gpt-6.2-sol","https://api.openai.com/v1/responses",env.OPENAI_API_KEY,openAiProxy)
   ];
 }
 export type StoryProviders = ReturnType<typeof storyProviders>;
