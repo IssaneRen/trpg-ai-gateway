@@ -3,7 +3,7 @@ import type { DatabaseSync } from "node:sqlite";
 import { reject } from "../auth/accounts.js";
 
 type Actor = { id: string; name: string; admin: boolean };
-type Question = { type: "choice" | "boolean" | "short"; prompt: string; options: string[]; multiple: boolean };
+type Question = { type: "choice" | "boolean" | "fill" | "short"; prompt: string; options: string[]; multiple: boolean };
 type Obj = Record<string, unknown>;
 function object(value: unknown): Obj {
   if (!value || typeof value !== "object" || Array.isArray(value)) reject(400, "需要有效的题目数据");
@@ -15,14 +15,14 @@ function field(value: unknown, max = 8000): string {
 }
 function question(input: unknown): Question {
   const {type, prompt, options, multiple} = object(input);
-  if (type !== "choice" && type !== "boolean" && type !== "short") reject(400, "题型应为 choice、boolean 或 short");
+  if (type !== "choice" && type !== "boolean" && type !== "short" && type !== "fill") reject(400, "题型应为 choice、boolean、fill 或 short");
   if (type === "choice" && (!Array.isArray(options) || options.length < 2 || options.length > 26))
     reject(400, "选择题需要 2 至 26 个选项");
   return {type, prompt: field(prompt), multiple: type === "choice" && multiple === true,
-    options: type === "boolean" ? ["正确", "错误"] : type === "short" ? [] : (options as unknown[]).map(v => field(v, 2000))};
+    options: type === "boolean" ? ["正确", "错误"] : type === "choice" ? (options as unknown[]).map(v => field(v, 2000)) : []};
 }
 function answer(q: Question, value: unknown) {
-  if (q.type === "short") return field(value);
+  if (q.type === "short" || q.type === "fill") return field(value);
   if (!Array.isArray(value) || !value.length || (!q.multiple && value.length !== 1)
       || new Set(value).size !== value.length || value.some(i => !Number.isInteger(i) || i < 0 || i >= q.options.length))
     reject(400, "请选择有效的答案");
@@ -43,12 +43,24 @@ export class ClocktowerQuiz {
       id TEXT PRIMARY KEY, run TEXT NOT NULL, reviewer TEXT NOT NULL, question INTEGER NOT NULL,
       verdict TEXT NOT NULL, note TEXT NOT NULL, written TEXT NOT NULL);
       CREATE INDEX IF NOT EXISTS quiz_marks_by_review ON quiz_marks(run,reviewer,question);`);
+    db.exec("BEGIN IMMEDIATE");
+    try {
+      if (!db.prepare("SELECT 1 FROM pragma_table_info('quiz_runs') WHERE name='thoughts'").get())
+        db.exec("ALTER TABLE quiz_runs ADD COLUMN thoughts TEXT NOT NULL DEFAULT '{}'");
+      if (!db.prepare("SELECT 1 FROM pragma_table_info('quiz_papers') WHERE name='instructions'").get())
+        db.exec("ALTER TABLE quiz_papers ADD COLUMN instructions TEXT NOT NULL DEFAULT ''");
+      db.exec("COMMIT");
+    } catch (error) {
+      db.exec("ROLLBACK");
+      throw error;
+    }
   }
   private run(id: string) {
-    const row = this.db.prepare(`SELECT r.*,p.title,p.questions,p.total FROM quiz_runs r
+    const row = this.db.prepare(`SELECT r.*,p.title,p.questions,p.total,p.instructions FROM quiz_runs r
       JOIN quiz_papers p ON p.id=r.paper WHERE r.id=?`).get(id);
     if (!row) reject(404, "找不到该答卷");
     return {...row, id, owner: String(row.owner), submitted: row.submitted, title: String(row.title),
+      thoughts: JSON.parse(String(row.thoughts)) as Record<string,string>,
       questions: JSON.parse(String(row.questions)) as Question[], answers: JSON.parse(String(row.answers)) as unknown[]};
   }
   private active(owner: string) {
@@ -111,8 +123,9 @@ export class ClocktowerQuiz {
       if (!Array.isArray(data.questions) || !data.questions.length || data.questions.length > 500)
         reject(400,"每份试卷需要 1 至 500 道题");
       const questions = data.questions.map(question);
-      const result = this.db.prepare("INSERT OR IGNORE INTO quiz_papers VALUES(?,?,?,?)")
-        .run(id,title,JSON.stringify(questions),questions.length);
+      const instructions = data.instructions === undefined ? "" : field(data.instructions);
+      const result = this.db.prepare("INSERT OR IGNORE INTO quiz_papers(id,title,questions,total,instructions) VALUES(?,?,?,?,?)")
+        .run(id,title,JSON.stringify(questions),questions.length,instructions);
       if (!result.changes) reject(409,"此文件已导入");
       return {id};
     }
@@ -159,10 +172,13 @@ export class ClocktowerQuiz {
       const index = Number(b.question);
       if (!Number.isInteger(index) || !run.questions[index]) reject(400,"题号无效");
       const value = answer(run.questions[index],b.answer);
+      const thought = b.thought === undefined || b.thought === "" ? "" : field(b.thought,4000);
       if (index === run.answers.length) {
         run.answers.push(value);
-        this.db.prepare("UPDATE quiz_runs SET answers=? WHERE id=?").run(JSON.stringify(run.answers),run.id);
-      } else if (JSON.stringify(run.answers[index]) !== JSON.stringify(value)) reject(409,"进度已改变，请重新打开草稿");
+        if (thought) run.thoughts[index] = thought;
+        this.db.prepare("UPDATE quiz_runs SET answers=?, thoughts=? WHERE id=?")
+          .run(JSON.stringify(run.answers),JSON.stringify(run.thoughts),run.id);
+      } else if (JSON.stringify(run.answers[index]) !== JSON.stringify(value) || (run.thoughts[index] ?? "") !== thought) reject(409,"进度已改变，请重新打开草稿");
       return {done:run.answers.length};
     }
     if (b.action === "submit") {

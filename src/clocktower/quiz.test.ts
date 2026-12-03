@@ -51,3 +51,16 @@ it("rejects malformed or duplicate imports without modifying the original paper"
   expect(() => quiz.write(owner,{...input,source:"b.json",paper:{questions:[{type:"choice",prompt:"题干"}]}})).toThrow();
   expect(view(owner,{}).papers).toHaveLength(1);
 });
+
+it("preserves optional reasoning with its answer for repeat requests, partial submissions and peer review", () => {
+  const paper = {title:"练习",instructions:"默认清醒健康",questions:[{type:"fill",prompt:"人数？"},{type:"boolean",prompt:"判断"}]};
+  quiz.write(owner,{action:"import",source:"fill",paper});
+  const id = quiz.write(owner,{action:"start",paper:"fill",previous:null}).id as string;
+  const save = {action:"answer",id,question:0,answer:"3",thought:"沿座次计数"};
+  quiz.write(owner,save);
+  quiz.write(owner,save);
+  expect(() => quiz.write(owner,{...save,thought:"不同的思路"})).toThrow();
+  expect(view(owner,{view:"run",id}).run).toMatchObject({answers:["3"],thoughts:{0:"沿座次计数"},instructions:paper.instructions});
+  quiz.write(owner,{action:"submit",id});
+  expect(view(reader,{view:"run",id}).run).toMatchObject({thoughts:{0:"沿座次计数"}});
+});
