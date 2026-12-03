@@ -79,3 +79,21 @@ it("advances past a blank with a thought without counting it as an answered ques
   expect(view(reader,{view:"peers"}).rows?.[0]).toMatchObject({done:1,total:2});
   expect(view(reader,{view:"run",id}).run).toMatchObject({answers:["",[0]],thoughts:{0:skip.thought}});
 });
+
+it("revises earlier answers and clears thoughts without losing later answers", () => {
+  const paper = {questions:[{type:"short",prompt:"理由"},{type:"boolean",prompt:"判定"}]};
+  quiz.write(owner,{action:"import",source:"revise.json",paper});
+  const id=quiz.write(owner,{action:"start",paper:"revise.json",previous:null}).id as string;
+  const first={action:"answer",id,question:0,answer:"",thought:"待查"};
+  quiz.write(owner,first);
+  quiz.write(owner,{action:"answer",id,question:1,answer:[0],thought:"已确认"});
+  const edit={...first,previousAnswer:"",previousThought:"待查",answer:"新理由",thought:""};
+  expect(quiz.write(owner,edit)).toEqual({done:2});
+  expect(quiz.write(owner,edit)).toEqual({done:2});
+  expect(()=>quiz.write(owner,{...edit,answer:"过期修改"})).toThrow();
+  expect(()=>quiz.write(reader,edit)).toThrow();
+  quiz.write(owner,{action:"submit",id});
+  expect(view(reader,{view:"run",id}).run).toMatchObject({answers:["新理由",[0]],thoughts:{1:"已确认"}});
+  expect(view(owner,{view:"run",id}).run?.thoughts[0]).toBeUndefined();
+  expect(()=>quiz.write(owner,edit)).toThrow();
+});

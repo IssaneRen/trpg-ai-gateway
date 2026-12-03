@@ -176,12 +176,18 @@ export class ClocktowerQuiz {
       if (!Number.isInteger(index) || !run.questions[index]) reject(400,"题号无效");
       const value = answer(run.questions[index],b.answer);
       const thought = b.thought === undefined || b.thought === "" ? "" : field(b.thought,4000);
-      if (index === run.answers.length) {
-        run.answers.push(value);
+      if (index > run.answers.length) reject(409,"请先保存前面的题目");
+      const saved = run.answers[index];
+      const savedThought = run.thoughts[index] ?? "";
+      if (JSON.stringify(saved) !== JSON.stringify(value) || savedThought !== thought) {
+        if (saved !== undefined && (JSON.stringify(b.previousAnswer) !== JSON.stringify(saved)
+            || b.previousThought !== savedThought)) reject(409,"这道题的答案已改变，请重新打开草稿");
+        run.answers[index] = value;
         if (thought) run.thoughts[index] = thought;
+        else delete run.thoughts[index];
         this.db.prepare("UPDATE quiz_runs SET answers=?, thoughts=? WHERE id=?")
           .run(JSON.stringify(run.answers),JSON.stringify(run.thoughts),run.id);
-      } else if (JSON.stringify(run.answers[index]) !== JSON.stringify(value) || (run.thoughts[index] ?? "") !== thought) reject(409,"进度已改变，请重新打开草稿");
+      }
       return {done:run.answers.length};
     }
     if (b.action === "submit") {
