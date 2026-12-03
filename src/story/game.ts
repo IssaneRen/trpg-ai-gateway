@@ -41,6 +41,27 @@ async function generate(author: EnabledModel, messages: ChatMessage[], effectKey
   } finally {clearTimeout(timer);}
 }
 
+// Read only recent narration from the selected run. A reminder affects the next
+// prompt; it never edits the transcript or interrupts streamed prose.
+function dialogueReminder(turns:Turn[]) {
+  const earlierLines=new Set<string>();
+  const recentSpeech:string[]=[];
+  const counterclaim=/我认(?!为|识|得|真|出|清|定|同).{0,90}我不认(?!为|识|得|同)/u;
+  for(const turn of turns.slice(-3)) {
+    const lines=Array.from(turn.text.matchAll(/[「“"]([^」”"\n]{1,240})[」”"]/gu),match=>match[1].trim());
+    // Also cover unquoted Chinese dialogue written after a speaker's colon.
+    const speech=lines.length ? lines : Array.from(turn.text.matchAll(/[：:]([^\n]{1,240})/gu),match=>match[1].trim());
+    recentSpeech.push(...speech);
+    if(counterclaim.test(recentSpeech.join(" ")) || speech.some(line=>line.length>=6 && earlierLines.has(line)))
+      return "前几轮用过相近的说法。保留人物已表达的意思。这一次把让步和驳斥的两截话整个拿掉，换一句只在此刻派得上用场的话。对方是在等个答复，第一句就答；对方已经动手，就写这件事办得怎么样。说完可以停。玩家点名要求复述原话时照录。";
+    for(const line of speech)earlierLines.add(line);
+  }
+}
+// Keep the two subjects and their polarity without teaching the next turn the
+// exact cadence. Touch only a complete quoted declarative pair in this form.
+const pairedStatement=/[「“"]([^「」“"，,；;。！？!?\n]{1,45}?)[，,]?我认(?:了)?[，,。；;]\s*(?:但是|可是|不过|但|可)?([^「」“"，,；;。！？!?\n]{1,45}?)[，,]?我不认[。.]?[」”"]/gu;
+const waitsForReply=/(?:^|[，。；！？：,;!?]\s*)(?:我)?(?:停下来|留下来|留在原地|安静地)?等(?:待)?[^，。；！？：,;!?]{0,4}(?:回答|回应|答复|开口)[。！.!\s]*$/u;
+
 export function addPoints(previous:Score, data:Record<string,unknown>):Score {
   function increment(key:keyof Score, cap:number) {
     const value = data[key];
@@ -84,8 +105,8 @@ export class StoryGame {
     return this.providers.map(({id,label,model,client})=>({id,label,model,enabled:!!client}));
   }
   catalog(owner:string, selectedStory?:string, runId?:string) {
-    return stories.map(({id,title,genre,role,premise,opening,choices,redLine})=>{
-      const story={id,title,genre,role,premise,opening,choices,redLine};
+    return stories.map(({id,title,genre,role,premise,opening,privateOpening,choices,redLine})=>{
+      const story={id,title,genre,role,premise,opening:opening+(privateOpening?.text ?? ""),choices,redLine};
       const count=Number(this.db.prepare("SELECT COUNT(*) AS n FROM story_runs WHERE owner=? AND story=?").get(owner,story.id)?.n ?? 0);
       const selected=story.id===selectedStory && runId;
       const row=selected
@@ -172,12 +193,23 @@ export class StoryGame {
         const round=story.turns.length+1;
         const setting=stories.find(item=>item.id===story.id)!;
         const offered=story.turns.at(-1)?.choices ?? setting.choices;
-        const history=story.turns.map(({action,text})=>({玩家实际行动:action,当时的正文:text}));
-        const context={玩家身份:setting.role,处境:setting.premise,开场:setting.opening,历史:history,
+        const delivery=dialogueReminder(story.turns);
+        const preserveWords=finish || /原话|原句|原文|逐字|一字不|复述|复读|重复|照[抄录读念]|证词|口供|引[述用]|刚才.{0,8}怎么说/u.test(action) || /推理|调查|代笔人/u.test(setting.genre+setting.role);
+        const history=story.turns.map(turn=>{
+          const retelling=delivery && !preserveWords ? turn.text.replace(pairedStatement,"〔转述：说话人接受“$1”，对“$2”有异议。〕") : turn.text;
+          return retelling===turn.text ? {玩家实际行动:turn.action,当时的正文:turn.text}
+            : {玩家实际行动:turn.action,当时的经过含转述:retelling};
+        });
+        const context={玩家身份:setting.role,处境:setting.premise,开场:setting.opening,
+          ...(setting.privateOpening ? {私下背景:{开场知情人:setting.privateOpening.knownBy,事实:setting.privateOpening.text,
+            使用条件:"其他人物只从本局当面听到或看到的事出发。怀疑可以问出缘由；提及隐情里的地点、经过或当事人，需要本局先有她获知该细节的具体事件。"}} : {}),
+          历史:history,
           状态名称:story.labels,当前状态:story.values,回合:round,本回合行动:action.trim(),
-          行动来源:finish ? "主动收尾" : offered.includes(action.trim()) ? "选择菜单中的这一个行动" : "玩家亲自写的行动与意图"};
-        const system="你是中文互动小说作者，用第二人称写眼前的戏。日常的一问一答可以只写几句，复杂行动可以多写一段。剧本《"+setting.title+"》。"+setting.direction+
-          " 旧存档已写过结局时，承接其后果继续。以本回合行动决定叙事速度和关注点；自由输入里和既定事实相容的人物配合、时间推进、场景转换要在本轮有实际结果。按本剧各维度的含义写出状态造成的取舍。数值本身不触发雷点。普通回合不要擅自完结。以JSON对象回复，第一个字段为text，先写正文。\n"+fictionSkill+"\n";
+          行动来源:finish ? "主动收尾" : offered.includes(action.trim()) ? "选择菜单中的这一个行动" : "玩家亲自写的行动与意图",
+          ...(delivery ? {本轮对白提醒:delivery} : {}),
+          ...(waitsForReply.test(action.trim()) ? {停笔位置:"玩家把话交给对方了。直接从对方开口或做决定写起。让玩家听完就知道对方怎么想。即使回答是暂时没想好，也用她平时说话的口气说出来，到这里交回下一步。"} : {})};
+        const system="你是中文互动小说作者，用第二人称写眼前的戏。剧本《"+setting.title+"》。"+setting.direction+"\n人物在开场时的打算和见闻（后来发生的事以本局经历为准）："+setting.cast+
+          " 旧存档已写过结局时，承接其后果继续。以本回合行动决定叙事速度和关注点；自由输入里和既定事实相容的人物配合、时间推进、场景转换要在本轮有实际结果。先让被问到的人按当前处境作出回应，写到玩家下一次真正能插手之处。评分依据在正文写完后填写；日常问答允许零变化。数值本身不触发雷点。普通回合不要擅自完结。以JSON对象回复，第一个字段为text，先写正文。\n"+fictionSkill+"\n";
         let ending=finish ? "玩家主动收尾" : "";
         let rating:Rating;
         let score=story.score, text="", choices:string[]=[];

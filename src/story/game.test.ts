@@ -389,3 +389,40 @@ test("管理员按局及当前版本删除，保留其他局，玩家不能删�
   expect(()=>storyRecords(s.db,"a",false,params)).toThrow("不存在");
   expect(()=>deleteStoryRecord(s.db,true,params)).toThrow("已经删除");
 });
+
+test("旧局中的成对表态触发对白提醒，重写只读取所选回合以前的正文",async()=>{
+  const s=setup();
+  const seed=(text:string)=>s.db.prepare("UPDATE story_runs SET turns=? WHERE runId='test-run'").run(JSON.stringify([{action:"问打算",text,choices:[]}]));
+  s.seed(1);
+  seed("她说：「车钱我认，欠你人情我不认。」");
+  await s.play();
+  const messages=s.chat.mock.lastCall![0].messages;
+  expect(JSON.parse(messages[1].content).本轮对白提醒).toContain("保留人物已表达的意思");
+  expect(JSON.parse(messages[1].content).历史[0]).toMatchObject({当时的经过含转述:"她说：〔转述：说话人接受“车钱”，对“欠你人情”有异议。〕"});
+  expect(s.story().turns[0].text).toBe("她说：「车钱我认，欠你人情我不认。」");
+  await s.play({action:"她刚才的原话是什么？"});
+  expect(JSON.parse(s.chat.mock.lastCall![0].messages[1].content).历史[0].当时的正文).toBe(s.story().turns[0].text);
+  expect(JSON.parse(messages[1].content).开场).not.toContain("住在阿岑家");
+  expect(JSON.parse(messages[1].content).私下背景.开场知情人).toBe("玩家和阿岑");
+  expect(s.story().opening).toContain("住在阿岑家");
+  expect(s.story()).not.toHaveProperty("privateOpening");
+  expect(storyRecords(s.db,"a",false,new URLSearchParams("run=test-run"))).toMatchObject({opening:s.story().opening});
+  expect(s.story()).not.toHaveProperty("cast");
+  seed("小满：菜钱我认。\n阿岑：你说我欠饭钱，我不认。");
+  await s.play({runId:"test-run",regenerate:1});
+  expect(JSON.parse(s.chat.mock.lastCall![0].messages[1].content)).not.toHaveProperty("本轮对白提醒");
+  seed("小满：菜钱我认。\n阿岑：你说我欠饭钱，我不认。");
+  await s.play();
+  expect(JSON.parse(s.chat.mock.lastCall![0].messages[1].content)).toHaveProperty("本轮对白提醒");
+  seed("她说：「我认识他，我不认识他哥哥。」");
+  await s.play();
+  expect(JSON.parse(s.chat.mock.lastCall![0].messages[1].content)).not.toHaveProperty("本轮对白提醒");
+});
+
+test("等待答复的停笔提示服从玩家最后的决定",async()=>{
+  const s=setup();
+  await s.play({action:"我问她去不去。我等她回答。"});
+  expect(JSON.parse(s.chat.mock.lastCall![0].messages[1].content)).toHaveProperty("停笔位置");
+  await s.play({action:"我没等她回答，先去楼下叫车。"});
+  expect(JSON.parse(s.chat.mock.lastCall![0].messages[1].content)).not.toHaveProperty("停笔位置");
+});

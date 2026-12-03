@@ -19,7 +19,7 @@ export function storyRecords(db:DatabaseSync, actor:string, admin:boolean, param
     const story=stories.find(item=>item.id===row.story)!;
     const turns=JSON.parse(String(row.turns)) as Turn[];
     return {canDelete:admin,revision:row.revision,owner:row.owner,story:story.id,title:story.title,labels:labels(story.id),number:row.number,runId:row.runId,archived:!!turns.at(-1)?.ending,
-      opening:story.opening,turns};
+      opening:story.opening+(story.privateOpening?.text ?? ""),turns};
   }
   const page=Number(params.get("page") || "1");
   if(!Number.isSafeInteger(page) || page<1 || page>1000000) reject(400,"页码无效");
