@@ -426,3 +426,56 @@ test("等待答复的停笔提示服从玩家最后的决定",async()=>{
   await s.play({action:"我没等她回答，先去楼下叫车。"});
   expect(JSON.parse(s.chat.mock.lastCall![0].messages[1].content)).not.toHaveProperty("停笔位置");
 });
+
+test.each([
+  {id:"room-bell",values:{suspense:18},change:{suspense:0,goalFound:0},won:false},
+  {id:"room-bell",values:{suspense:15},change:{suspense:1,goalFound:1},won:false},
+  {id:"room-bell",values:{suspense:15},change:{suspense:3,goalFound:1},won:true},
+  {id:"encore",values:{man:80,cen:80,thrill:59},change:{man:0,cen:0,thrill:0},won:false},
+  {id:"encore",values:{man:80,cen:79,thrill:60},change:{man:0,cen:0,thrill:0},won:false},
+  {id:"encore",values:{man:80,cen:80,thrill:59},change:{man:0,cen:0,thrill:1},won:true}
+])("第30轮按本剧的全部条件判定 $id $values $won",async({id,values,change,won})=>{
+  const s=setup();
+  const history=Array.from({length:29},()=>({action:"继续",text:"已经发生的事",choices:[],score:{progress:40,closure:30,consequences:30},rating:{values}}));
+  insertRun(s.db,"a",id,"new-goal","previous",JSON.stringify(history),null);
+  const json=(data:unknown)=>({content:JSON.stringify(data)});
+  s.chat.mockResolvedValueOnce(json({text:"事情有了进展。",choices:["走","留","问"],progress:0,closure:0,consequences:0,trigger:"",effects:{...change,reason:"实际行动"}}));
+  s.chat.mockResolvedValueOnce(json({text:"终章。",effects:{...Object.fromEntries(Object.keys(values).map(k=>[k,-4])),reason:"收尾"}}));
+  const list=await s.game.play("a",{story:id,revision:"previous",runId:"new-goal",action:"继续"},()=>{});
+  const run=list.find(g=>g.id===id)!;
+  expect(!!run.ending).toBe(won);
+  if(won) {
+    expect(run.ending).toMatch(/^达成目标/);
+    expect(Object.entries(run.goal!.minimums).every(([key,min])=>run.values[key]>=min)).toBe(true);
+  }
+  expect(list[0].id).toBe("room-bell");
+  expect(list[list.findIndex(g=>g.id==="affair")+1].id).toBe("encore");
+});
+
+test("找到黄姨能跨回合保存，重写发现回合或另开一局独立判定",async()=>{
+  const s=setup();
+  let found=1;
+  s.chat.mockImplementation(async()=>({content:JSON.stringify({text:"夜班还在继续。",choices:["去看看","问护士","坐下来"],progress:1,closure:1,consequences:1,trigger:"",effects:{goalFound:found,suspense:4,reason:"搜寻结果"}})}));
+  const current=()=>s.game.catalog("a").find(g=>g.id==="room-bell")!;
+  const play=(extra:Record<string,unknown>={})=>s.game.play("a",{story:"room-bell",action:"去找她",runId:current().runId,revision:current().revision,...extra},()=>{});
+  await play();
+  expect(current().goal?.discovered).toBe(true);
+  found=0; await play({regenerate:1});
+  expect(current().goal?.discovered).toBe(false);
+  found=1; await play(); found=0; await play();
+  expect(current().goal?.discovered).toBe(true);
+  expect(current().ending).toBe("");
+  await play({restart:true});
+  expect(current().goal?.discovered).toBe(false);
+});
+
+test("第50轮仍未找到人时按未达标结算，不凭成熟度补发目标",async()=>{
+  const s=setup();
+  insertRun(s.db,"a","room-bell","last","old",JSON.stringify(Array.from({length:49},()=>({text:"听见动静",action:"询问",choices:[],rating:{values:{suspense:60}}}))),null);
+  s.chat.mockResolvedValueOnce({content:JSON.stringify({text:"仍然没有找到她。",choices:[],progress:0,consequences:0,closure:0,trigger:"",effects:{suspense:0,goalFound:0,reason:"只有线索"}})});
+  s.chat.mockResolvedValueOnce({content:JSON.stringify({text:"值班的人接下了寻找她的事。"})});
+  const run=(await s.game.play("a",{story:"room-bell",runId:"last",revision:"old",action:"查看交班记录"},()=>{}))[0];
+  expect(run.ending).toBe("达到第 50 回合");
+  expect(run.goal?.discovered).toBe(false);
+  expect(JSON.parse(s.chat.mock.lastCall![0].messages[1].content).目标结果).toBe("条件尚未全部满足");
+});

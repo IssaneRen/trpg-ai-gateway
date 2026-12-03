@@ -8,10 +8,10 @@ import type { ModelOption, StoryProviders } from "./providers.js";
 import { applyRating, ratingFor, valuesFor, dimensionLabels, labels, type Values, ratingPrompt, replyEffects, standardRules, type Rating } from "./ratings.js";
 import {previewText,type StoryPreview} from "./preview.js";
 import { initializeRuns,insertRun } from "./runs.js";
-import { stories } from "./stories.js";
+import { stories, type StoryGoal } from "./stories.js";
 
 export type Score = { progress:number; consequences:number; closure:number };
-export type Turn = { at?:string; rating?:Rating; action:string; text:string; choices:string[]; score?:Score; ending?:string; provider?:string; preference?:string };
+export type Turn = { discovered?:boolean; at?:string; rating?:Rating; action:string; text:string; choices:string[]; score?:Score; ending?:string; provider?:string; preference?:string };
 const initial: Score = {progress:0, consequences:0, closure:0};
 const limit = 50;
 const fictionSkill=matter(readFileSync(new URL("../../skills/story-fiction/SKILL.md",import.meta.url),"utf8")).content.trim();
@@ -72,18 +72,32 @@ export function addPoints(previous:Score, data:Record<string,unknown>):Score {
   return {progress:increment("progress",40),consequences:increment("consequences",30),closure:increment("closure",30)};
 }
 
-function chapter(previous:Score, round:number, result:StoryReply, previousValues:Values, rules:typeof standardRules) {
+function goalMet(goal:StoryGoal, values:Values, discovered:boolean) {
+  return (!goal.discovery || discovered) && Object.entries(goal.minimums).every(([key,min])=>values[key]>=min);
+}
+
+function chapter(previous:Score, round:number, result:StoryReply, previousValues:Values, rules:typeof standardRules, goal?:StoryGoal, discovered=false) {
   const score=addPoints(previous,result);
   const text=result.text.trim();
   const choices=Array.isArray(result.choices) ? result.choices.filter((s:unknown)=>typeof s==="string" && s.trim() && s.length<=360).slice(0,3) : [];
   if(typeof result.trigger!=="string" || result.trigger.length>300) reject(502,"雷点判定格式有误，请重试。");
+  let effects=replyEffects(result);
+  if(goal?.discovery) {
+    if(!effects || typeof effects!=="object" || !("goalFound" in effects) || (effects.goalFound!==0 && effects.goalFound!==1))
+      reject(502,"缺少有效的搜索结果");
+    const {goalFound,...deltas}=effects;
+    discovered ||= goalFound===1;
+    effects=deltas;
+  }
+  const rating=applyRating(previousValues,effects,false,rules);
   let ending="";
   if(result.trigger.trim()) ending="触发雷点："+result.trigger.trim();
+  else if(round>=30 && goal && goalMet(goal,rating.values,discovered)) ending="达成目标："+goal.title;
   else if(round>=limit) ending="达到第 50 回合";
-  else if(round>=30 && score.progress+score.consequences+score.closure>=80) ending="剧情成熟度达到 80 分";
+  else if(!goal && round>=30 && score.progress+score.consequences+score.closure>=80) ending="剧情成熟度达到 80 分";
   if(!ending && !choices.length) reject(502,"模型未生成可选行动，请重试。");
   if(!ending && new Set(choices.map((choice:string)=>choice.trim())).size!==3) reject(502,"需要三个不同的行动选项");
-  return {score,text,choices,ending,rating:applyRating(previousValues,replyEffects(result),false,rules)};
+  return {score,text,choices,ending,rating,discovered};
 }
 
 export class StoryGame {
@@ -105,7 +119,7 @@ export class StoryGame {
     return this.providers.map(({id,label,model,client})=>({id,label,model,enabled:!!client}));
   }
   catalog(owner:string, selectedStory?:string, runId?:string) {
-    return stories.map(({id,title,genre,role,premise,opening,privateOpening,choices,redLine})=>{
+    return stories.map(({id,title,genre,role,premise,opening,privateOpening,choices,redLine,goal})=>{
       const story={id,title,genre,role,premise,opening:opening+(privateOpening?.text ?? ""),choices,redLine};
       const count=Number(this.db.prepare("SELECT COUNT(*) AS n FROM story_runs WHERE owner=? AND story=?").get(owner,story.id)?.n ?? 0);
       const selected=story.id===selectedStory && runId;
@@ -119,7 +133,7 @@ export class StoryGame {
       const route=this.order(story.id);
       // Before routes existed, DeepSeek was the default for every story.
       const saved=last?.preference ?? (last?.provider==="deepseek" ? "" : last?.provider);
-      return {...story,runId:row ? String(row.runId) : null,number:Number(row?.number ?? 0),runCount:count,limit,rules,legacyLabels:labels(story.id),labels:dimensionLabels(dimensions),values:valuesFor(dimensions,last?.rating?.values),revision:String(row?.revision ?? ""),turns,score:last?.score ?? initial,
+      return {...story,...(goal ? {goal:{title:goal.title,minimums:goal.minimums,discovery:goal.discovery?.label,discovered:turns.some(t=>t.discovered)}} : {}),runId:row ? String(row.runId) : null,number:Number(row?.number ?? 0),runCount:count,limit,rules,legacyLabels:labels(story.id),labels:dimensionLabels(dimensions),values:valuesFor(dimensions,last?.rating?.values),revision:String(row?.revision ?? ""),turns,score:last?.score ?? initial,
         ending:last?.ending ?? "",provider:route.find(p=>p.id===saved)?.id ?? route[0].id};
     });
   }
@@ -169,13 +183,13 @@ export class StoryGame {
         let retried=false;
         let locked:EnabledModel | undefined;
         async function write<T>(primary:EnabledModel, backup:EnabledModel | undefined, messages:ChatMessage[],
-          validate:(result:StoryReply)=>T, failure:string) {
+          validate:(result:StoryReply)=>T, failure:string, effectKeys=keys) {
           const attempt=async(author:EnabledModel)=>{
             disconnect?.throwIfAborted();
             const continuing=!!locked;
             let separator=continuing;
             if(!continuing)preview?.({type:"reset"});
-            return validate(await generate(author,messages,keys,event=>{
+            return validate(await generate(author,messages,effectKeys,event=>{
               if(event.type!=="delta")return;
               if(event.text.trim())locked=author;
               preview?.({type:"delta",text:(separator ? "\n\n" : "")+event.text});
@@ -200,7 +214,7 @@ export class StoryGame {
           return retelling===turn.text ? {玩家实际行动:turn.action,当时的正文:turn.text}
             : {玩家实际行动:turn.action,当时的经过含转述:retelling};
         });
-        const context={玩家身份:setting.role,处境:setting.premise,开场:setting.opening,
+        const context={...(setting.goal ? {本局目标:setting.goal.title,达标数值:setting.goal.minimums} : {}),玩家身份:setting.role,处境:setting.premise,开场:setting.opening,
           ...(setting.privateOpening ? {私下背景:{开场知情人:setting.privateOpening.knownBy,事实:setting.privateOpening.text,
             使用条件:"其他人物只从本局当面听到或看到的事出发。怀疑可以问出缘由；提及隐情里的地点、经过或当事人，需要本局先有她获知该细节的具体事件。"}} : {}),
           历史:history,
@@ -211,30 +225,41 @@ export class StoryGame {
         const system="你是中文互动小说作者，用第二人称写眼前的戏。剧本《"+setting.title+"》。"+setting.direction+"\n人物在开场时的打算和见闻（后来发生的事以本局经历为准）："+setting.cast+
           " 旧存档已写过结局时，承接其后果继续。以本回合行动决定叙事速度和关注点；自由输入里和既定事实相容的人物配合、时间推进、场景转换要在本轮有实际结果。先让被问到的人按当前处境作出回应，写到玩家下一次真正能插手之处。评分依据在正文写完后填写；日常问答允许零变化。数值本身不触发雷点。普通回合不要擅自完结。以JSON对象回复，第一个字段为text，先写正文。\n"+fictionSkill+"\n";
         let ending=finish ? "玩家主动收尾" : "";
-        let rating:Rating;
+        const goal=setting.goal;
+        let discovered=story.turns.some(t=>t.discovered);
+        const discovery=goal?.discovery;
+        const chapterKeys=discovery ? [...keys,"goalFound"] : keys;
+        let rating:Rating|undefined;
         let score=story.score, text="", choices:string[]=[];
         let author=selected.id;
         if(!finish) {
           const failure=route.length>1 ? "续写失败，进度已保留。请在「续写作者」中手动换个模型再试。" : "续写失败，当前仅启用一个模型，进度已保留，请稍后再试。";
           const reply=await write(selected,chapterBackup,[{role:"system",content:system+rubric+
-            " 普通回合必须返回这个完整结构，字段名逐一照写：{\"text\":\"剧情\",\"choices\":[\"行动一\",\"行动二\",\"行动三\"],\"progress\":0,\"consequences\":0,\"closure\":0,\"trigger\":\"\",\"effects\":" + JSON.stringify({...Object.fromEntries(keys.map(key=>[key,0])),reason:"评分依据"}) + "}。progress、consequences、closure是本轮带来的目标推进、选择产生的后果、已回收线索或承诺，每项为0至3整数（无0，轻微1，显著2，决定性3）。"+
+            (discovery ? " 此外 effects 必须包含单独事件字段 goalFound（整数）。"+discovery.rule+" 本轮实际满足填1，其余填0。此前找到："+(discovered?"是":"否")+"。已找到的人继续留在剧情中。" : "")+
+            " 普通回合必须返回这个完整结构，字段名逐一照写：{\"text\":\"剧情\",\"choices\":[\"行动一\",\"行动二\",\"行动三\"],\"progress\":0,\"consequences\":0,\"closure\":0,\"trigger\":\"\",\"effects\":" + JSON.stringify({...Object.fromEntries(chapterKeys.map(key=>[key,0])),reason:"评分依据"}) + "}。progress、consequences、closure是本轮带来的目标推进、选择产生的后果、已回收线索或承诺，每项为0至3整数（无0，轻微1，显著2，决定性3）。"+
             " trigger平时返回空字符串。唯一雷点："+setting.redLine+" 只有本轮已经发生且全部条件满足才用一句话写明事实；设想、玩笑、否定、普通挫折均不触发。不可自行编造雷点来结束。"},
-            {role:"user",content:JSON.stringify(context)}],result=>chapter(score,round,result,story.values,story.rules),failure);
-          ({score,text,choices,ending,rating}=reply.value);
+            {role:"user",content:JSON.stringify(context)}],result=>chapter(score,round,result,story.values,story.rules,goal,discovered),failure,chapterKeys);
+          ({score,text,choices,ending,rating,discovered}=reply.value);
           author=reply.author;
         }
         if(ending) {
           checkSession();
+          const achieved=goal && goalMet(goal,rating?.values ?? story.values,discovered);
+          const outcome=goal ? {本剧目标:goal.title,目标结果:achieved?"条件已满足":"条件尚未全部满足",已确认找到目标:discovery ? discovered : undefined} : {};
           const chapterText=locked ? text : "";
           const finale=await write(locked ?? ds,locked ? undefined : route.find(option=>option.id==="deepseek-backup"),[{role:"system",content:system+
-            " 现在写终章。承接本轮后果，具体交代人物、目标和未了事项。返回含text和effects的JSON对象，不再给选项。按最终呈现的全回合剧情相对回合开始时的状态评分。"+rubric},
-            {role:"user",content:JSON.stringify({...context,本轮后果:text,收尾原因:ending,评分:score})}],result=>({text:result.text.trim(),rating:applyRating(story.values,replyEffects(result),false,story.rules)}),"DeepSeek 暂时无法写结局，进度已保留，请稍后重试。");
-          ({text,rating}=finale.value);
+            " 现在写终章。承接本轮后果，具体交代人物、目标和未了事项。返回含text和effects的JSON对象，不再给选项。按最终呈现的全回合剧情相对回合开始时的状态评分。"+(goal?"按给出的目标结果写终章。未达成时如实写已走到哪一步。":"")+rubric},
+            {role:"user",content:JSON.stringify({...context,本轮后果:text,收尾原因:ending,评分:score,...outcome})}],result=>({text:result.text.trim(),rating:goal ? rating : applyRating(story.values,replyEffects(result),false,story.rules)}),"DeepSeek 暂时无法写结局，进度已保留，请稍后重试。");
+          text=finale.value.text;
+          // For a goal-driven ending the chapter (or last saved turn when the
+          // player stops) already determined its outcome. Keep that score.
+          if(!goal) rating=finale.value.rating;
+          else rating ??= applyRating(story.values,{...Object.fromEntries(keys.map(key=>[key,0])),reason:"主动收尾，沿用最后一次行动的状态。"},false,story.rules);
           if(chapterText)text=chapterText+"\n\n"+text;
           author=finale.author;
           choices=[];
         }
-        story.turns.push({rating:{...rating!,labels:story.labels},at:new Date().toISOString(),action:action.trim(),text,choices,score,ending,provider:author,preference:selected.id===route[0].id ? "" : selected.id});
+        story.turns.push({...(discovered ? {discovered:true} : {}),rating:{...rating!,labels:story.labels},at:new Date().toISOString(),action:action.trim(),text,choices,score,ending,provider:author,preference:selected.id===route[0].id ? "" : selected.id});
       }
       checkSession();
       const revision=randomUUID();
