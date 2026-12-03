@@ -12,6 +12,8 @@ import { reject } from "../auth/accounts.js";
 export class FuTables {
   constructor(private db: DatabaseSync) {
     db.exec(`CREATE TABLE IF NOT EXISTS fu_tables(owner TEXT PRIMARY KEY, rev INTEGER NOT NULL DEFAULT 0, snapshot BLOB, title TEXT NOT NULL DEFAULT '');
+      CREATE TABLE IF NOT EXISTS fu_archives(owner TEXT NOT NULL, episode INTEGER NOT NULL, name TEXT NOT NULL,
+        createdAt TEXT NOT NULL, version INTEGER NOT NULL, snapshot BLOB NOT NULL, PRIMARY KEY(owner, episode));
       CREATE TABLE IF NOT EXISTS fu_members(owner TEXT NOT NULL, member TEXT NOT NULL, PRIMARY KEY(owner, member));`);
     if (!db.prepare("SELECT name FROM pragma_table_info('fu_tables') WHERE name='title'").get())
       db.exec("ALTER TABLE fu_tables ADD COLUMN title TEXT NOT NULL DEFAULT ''");
@@ -97,6 +99,47 @@ export class FuTables {
       }
     }
     return Buffer.from(bytes || []).toString("base64");
+  }
+
+  archives(owner: string) {
+    return this.db.prepare("SELECT episode,name,createdAt,version FROM fu_archives WHERE owner=? ORDER BY episode DESC").all(owner);
+  }
+
+  archive(owner: string, episode: number) {
+    const row = this.db.prepare("SELECT episode,name,createdAt,version,snapshot FROM fu_archives WHERE owner=? AND episode=?").get(owner,episode);
+    if (!row) reject(404, "存档不存在");
+    return {...row, snapshot: Buffer.from(row.snapshot as Uint8Array).toString("base64")};
+  }
+
+  saveArchive(owner: string, user: string, input: unknown) {
+    if (!input || typeof input !== "object") reject(400, "存档请求格式错误");
+    const {mode, name, rev, episode, version} = input as Record<string, unknown>;
+    if ((mode !== "create" && mode !== "update") || typeof name !== "string" || name.length > 160 ||
+        !Number.isSafeInteger(rev) || !Number.isSafeInteger(episode) || !Number.isSafeInteger(version)) reject(400, "存档参数无效");
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      if (this.check(owner, user) !== rev) reject(409, "草稿已变化，请同步后再保存");
+      const last = this.db.prepare("SELECT episode,version,name FROM fu_archives WHERE owner=? ORDER BY episode DESC LIMIT 1").get(owner);
+      if ((last?.episode ?? 0) !== episode || (last?.version ?? 0) !== version) reject(409, "团友刚保存了新版本，请核对最新一次存档");
+      const snapshot = this.snapshot(owner);
+      if (!snapshot || (mode === "update" && !last)) reject(400, "还没有可保存的记录");
+      if (last && this.db.prepare("SELECT 1 FROM fu_archives WHERE owner=? AND episode=? AND snapshot=?")
+        .get(owner,last.episode,snapshot)) reject(409, "草稿内容与最新存档一致");
+      if (mode === "update") {
+        this.db.prepare("UPDATE fu_archives SET name=?,version=version+1,snapshot=? WHERE owner=? AND episode=?")
+          .run(name.trim() || last!.name, snapshot, owner, last!.episode);
+      } else {
+        const next = Number(episode) + 1;
+        const now = new Date();
+        const row = this.db.prepare("SELECT t.title,a.nickname FROM fu_tables t JOIN accounts a ON a.id=t.owner WHERE owner=?").get(owner)!;
+        const stamp = new Intl.DateTimeFormat("sv-SE", {timeZone:"Asia/Shanghai", dateStyle:"short", timeStyle:"short"}).format(now);
+        const defaultName = (row.title || row.nickname + "的共写桌") + " · " + stamp + " · 第" + next + "集";
+        this.db.prepare("INSERT INTO fu_archives(owner,episode,name,createdAt,version,snapshot) VALUES(?,?,?,?,1,?)")
+          .run(owner,next,name.trim() || defaultName,now.toISOString(),snapshot);
+      }
+      this.db.exec("COMMIT");
+    } catch (error) { this.db.exec("ROLLBACK"); throw error; }
+    return this.archives(owner);
   }
 
   append(owner: string, user: string, delta: Uint8Array) {

@@ -565,16 +565,26 @@ export function createApp(config: RuntimeConfig = loadRuntimeConfig(), options: 
         };
         const user = identity();
         fuTables ??= new (await import("./writing/fu-table.js")).FuTables(store.db);
-        const route = /^\/api\/writing\/tables(?:\/([a-z0-9._-]{1,64})(\/members)?)?$/.exec(url.pathname);
+        const route = /^\/api\/writing\/tables(?:\/([a-z0-9._-]{1,64})(\/members|\/archives(?:\/[1-9][0-9]*)?)?)?$/.exec(url.pathname);
         if (!route) reject(404, "共写桌不存在");
-        const [, owner, members] = route;
+        const [, owner, resource] = route;
         const method = request.method;
         let result: unknown = { ok: true };
         if (!owner && method === "GET") result = fuTables.list(user);
         else if (!owner && method === "POST") fuTables.create(user);
         else if (owner) {
           const rev = fuTables.check(owner, user);
-          if (members) {
+          if (resource?.startsWith("/archives")) {
+            const episode = resource.split("/")[2];
+            if (method === "GET") result = episode ? fuTables.archive(owner, Number(episode)) : fuTables.archives(owner);
+            else if (method === "POST" && !episode) {
+              const body = await readBoundedBody(request, 2048);
+              let input: unknown;
+              try { input = JSON.parse(Buffer.from(body).toString("utf8")); }
+              catch { reject(400, "存档请求格式错误"); }
+              result = fuTables.saveArchive(owner, identity(), input);
+            } else reject(405, "不支持的操作");
+          } else if (resource === "/members") {
             if (owner !== user) reject(403, "仅创建者可管理成员");
             if (method === "GET") result = fuTables.members(owner);
             else if (method === "PUT") {

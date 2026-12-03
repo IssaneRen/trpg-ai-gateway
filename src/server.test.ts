@@ -1,4 +1,4 @@
-import { mkdtempSync, mkdirSync, readdirSync, writeFileSync } from "node:fs";
+import { rmSync, mkdtempSync, mkdirSync, readdirSync, writeFileSync } from "node:fs";
 import { readFile, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -470,6 +470,55 @@ async function withServer<T>(
 }
 
 describe("FU shared writing desks", () => {
+  it("freezes synced drafts, serializes competing saves and limits updates to the latest session", async () => {
+    const { Accounts } = await import("./auth/accounts.js");
+    const Y = await import("yjs");
+    const fixture = createFixture();
+    try {
+      const db = await Accounts.open(fixture.config);
+      await db.create("archivist","团长","test-password");
+      const headers = {cookie:"__Host-issane="+await db.login("archivist","test-password"),"x-fu-account":"archivist"};
+      db.db.close();
+      const room = "/api/writing/tables/archivist";
+      const url = room + "/archives";
+      let firstSnapshot: string;
+      await withServer(fixture.config,new FakeProvider(),async base => {
+        const post = (path:string, body?: BodyInit) => fetch(base+path,{method:"POST",headers,body});
+        const save = (mode:string,rev:number,episode:number,version:number,name="") =>
+          post(url,JSON.stringify({mode,rev,episode,version,name}));
+        expect((await post("/api/writing/tables")).status).toBe(200);
+        expect(await (await fetch(base+url,{headers})).json()).toEqual([]);
+        expect((await save("update",0,0,0)).status).toBe(400);
+        const draft = new Y.Doc();
+        const add = async (note:string) => {
+          draft.getText("sessionSummary").insert(0,note);
+          expect((await post(room,new Uint8Array(Y.encodeStateAsUpdate(draft)))).status).toBe(200);
+        };
+        await add("抵达港口");
+        expect((await save("create",0,0,0)).status).toBe(409);
+        const both = await Promise.all([save("create",1,0,0),save("create",1,0,0)]);
+        expect(both.map(r=>r.status).sort()).toEqual([200,409]);
+        const first=await (await fetch(base+url+"/1",{headers})).json();
+        firstSnapshot=first.snapshot;
+        expect(first.name).toMatch(/^团长的共写桌 · .+ · 第1集$/);
+        expect((await save("create",1,1,1)).status).toBe(409);
+        await add("到灯塔");
+        expect((await save("create",2,1,1,"潮声")).status).toBe(200);
+        await add("归来");
+        expect((await save("update",3,1,1)).status).toBe(409);
+        expect((await save("update",3,2,1,"夜归")).status).toBe(200);
+        expect((await save("update",3,2,1)).status).toBe(409);
+        expect((await fetch(base+url+"/2")).status).toBe(401);
+      });
+      await withServer(fixture.config,new FakeProvider(),async base => {
+        const list=await (await fetch(base+url,{headers})).json();
+        expect(list.map((e:{episode:number})=>e.episode)).toEqual([2,1]);
+        expect(list[0]).toMatchObject({name:"夜归",version:2});
+        const older=await (await fetch(base+url+"/1",{headers})).json();
+        expect(older.snapshot).toBe(firstSnapshot);
+      });
+    } finally { rmSync(fixture.root,{recursive:true,force:true}); }
+  });
   it("merges four independent writers, replays retries and enforces membership across restarts", async () => {
     const { Accounts } = await import("./auth/accounts.js");
     const Y = await import("yjs");
