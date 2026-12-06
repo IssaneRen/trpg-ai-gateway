@@ -177,10 +177,9 @@ export class StoryGame {
         const action=finish ? "在这里为故事收尾" : rewrite?.action ?? body.action;
         if(typeof action!=="string" || !action.trim() || action.length>360) reject(400,"请输入 1 至 360 字的行动。");
         const route=this.order(story.id);
-        const ds=route.find(option=>option.id==="deepseek")!;
-        const selected=finish ? ds : route.find(option=>option.id===(body.provider ?? story.provider));
+        const selected=route.find(option=>option.id===(body.provider ?? story.provider));
         if(!selected) reject(400,"所选提供商尚未配置，请选择已启用的模型。");
-        const chapterBackup=finish ? undefined : route.find(option=>option.model!==selected.model);
+        const backupAuthor=route.find(option=>option.model!==selected.model);
         let retried=false;
         let locked:EnabledModel | undefined;
         async function write<T>(primary:EnabledModel, backup:EnabledModel | undefined, messages:ChatMessage[],
@@ -198,11 +197,11 @@ export class StoryGame {
             },disconnect,continuing));
           };
           const canRetry=backup && !retried;
-          try { return {value:await attempt(primary),author:primary.id}; }
+          try { return {value:await attempt(primary),author:primary}; }
           catch { if(locked)reject(502,"本回合生成中断，原进度已保留，可重新生成。"); if(!canRetry) reject(502,failure); }
           checkSession();
           retried=true;
-          try { return {value:await attempt(backup),author:backup.id}; }
+          try { return {value:await attempt(backup),author:backup}; }
           catch { reject(502,failure); }
         }
         const round=story.turns.length+1;
@@ -232,10 +231,10 @@ export class StoryGame {
         const chapterKeys=discovery ? [...keys,"goalFound"] : keys;
         let rating:Rating|undefined;
         let score=story.score, text="", choices:string[]=[];
-        let author=selected.id;
+        let author=selected;
         if(!finish) {
           const failure=route.length>1 ? "续写失败，进度已保留。请在「续写作者」中手动换个模型再试。" : "续写失败，当前仅启用一个模型，进度已保留，请稍后再试。";
-          const reply=await write(selected,chapterBackup,[{role:"system",content:system+rubric+
+          const reply=await write(selected,backupAuthor,[{role:"system",content:system+rubric+
             (discovery ? " 此外 effects 必须包含单独事件字段 goalFound（整数）。"+discovery.rule+" 本轮实际满足填1，其余填0。此前找到："+(discovered?"是":"否")+"。已找到的人继续留在剧情中。" : "")+
             " 普通回合必须返回这个完整结构，字段名逐一照写：{\"text\":\"剧情\",\"choices\":[\"行动一\",\"行动二\",\"行动三\"],\"progress\":0,\"consequences\":0,\"closure\":0,\"trigger\":\"\",\"effects\":" + JSON.stringify({...Object.fromEntries(chapterKeys.map(key=>[key,0])),reason:"评分依据"}) + "}。progress、consequences、closure是本轮带来的目标推进、选择产生的后果、已回收线索或承诺，每项为0至3整数（无0，轻微1，显著2，决定性3）。"+
             " trigger平时返回空字符串。唯一雷点："+setting.redLine+" 只有本轮已经发生且全部条件满足才用一句话写明事实；设想、玩笑、否定、普通挫折均不触发。不可自行编造雷点来结束。"},
@@ -248,9 +247,9 @@ export class StoryGame {
           const achieved=goal && goalMet(goal,rating?.values ?? story.values,discovered);
           const outcome=goal ? {本剧目标:goal.title,目标结果:achieved?"条件已满足":"条件尚未全部满足",已确认找到目标:discovery ? discovered : undefined} : {};
           const chapterText=locked ? text : "";
-          const finale=await write(locked ?? ds,locked ? undefined : route.find(option=>option.id==="deepseek-backup"),[{role:"system",content:system+
+          const finale=await write(locked ?? author,locked ? undefined : backupAuthor,[{role:"system",content:system+
             " 现在写终章。承接本轮后果，具体交代人物、目标和未了事项。返回含text和effects的JSON对象，不再给选项。按最终呈现的全回合剧情相对回合开始时的状态评分。"+(goal?"按给出的目标结果写终章。未达成时如实写已走到哪一步。":"")+rubric},
-            {role:"user",content:JSON.stringify({...context,本轮后果:text,收尾原因:ending,评分:score,...outcome})}],result=>({text:result.text.trim(),rating:goal ? rating : applyRating(story.values,replyEffects(result),false,story.rules)}),"DeepSeek 暂时无法写结局，进度已保留，请稍后重试。");
+            {role:"user",content:JSON.stringify({...context,本轮后果:text,收尾原因:ending,评分:score,...outcome})}],result=>({text:result.text.trim(),rating:goal ? rating : applyRating(story.values,replyEffects(result),false,story.rules)}),"结局生成失败，进度已保留，请重试或切换续写作者。");
           text=finale.value.text;
           // For a goal-driven ending the chapter (or last saved turn when the
           // player stops) already determined its outcome. Keep that score.
@@ -260,7 +259,7 @@ export class StoryGame {
           author=finale.author;
           choices=[];
         }
-        story.turns.push({...(discovered ? {discovered:true} : {}),rating:{...rating!,labels:story.labels},at:new Date().toISOString(),action:action.trim(),text,choices,score,ending,provider:author,preference:selected.id===route[0].id ? "" : selected.id});
+        story.turns.push({...(discovered ? {discovered:true} : {}),rating:{...rating!,labels:story.labels},at:new Date().toISOString(),action:action.trim(),text,choices,score,ending,provider:author.id,preference:selected.id===route[0].id ? "" : selected.id});
       }
       checkSession();
       const revision=randomUUID();

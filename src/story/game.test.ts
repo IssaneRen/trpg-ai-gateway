@@ -44,12 +44,12 @@ test.each([[3,15],[0,20]])("每项增量 %i 时正常结局出现在第 %i 回�
   }
   expect(s.story().turns.at(-1)?.choices).toEqual([]);
 });
-test("雷点触发可提前结束，切换模型后仍由 DS 写结局",async()=>{
+test("雷点触发可提前结束，由本回合的作者写结局",async()=>{
   const s=setup();
   const grok=vi.fn(async()=>({content:JSON.stringify({text:"已完成交接",effects,choices:[],trigger:"双方终止联系并交接完毕",progress:2,consequences:3,closure:3})}));
   s.providers.find(p=>p.id==="grok")!.client={chat:grok};
   await s.play({provider:"grok"});
-  expect(grok).toHaveBeenCalledTimes(1);expect(s.chat).toHaveBeenCalledTimes(1);
+  expect(grok).toHaveBeenCalledTimes(2);expect(s.chat).not.toHaveBeenCalled();
   expect(s.story().ending).toContain("触发雷点");
 });
 test("拒绝未配置的提供商和旧版本；撤销会话时不写档",async()=>{
@@ -143,7 +143,7 @@ test("已有默认 DS 存档采用新的剧本首选，并保留以前手选的�
   }
 });
 
-test("主动结局失败时只用 DeepSeek 备用型号，并保存一次",async()=>{
+test("主动结局首字前失败时按路由换一次备用型号，并保存一次",async()=>{
   const s=setup();
   s.chat.mockRejectedValueOnce(Error("主模型离线"));
   s.providers.push({id:"deepseek-backup",label:"Pro",model:"pro",client:{chat:async()=>({content:JSON.stringify({text:"已经交接。",effects})})}});
@@ -494,4 +494,18 @@ test("超过新上限的旧局在下次行动收尾，重写终章保留此前�
   expect(s.story().turns).toHaveLength(26);
   expect(s.story().turns.slice(0,-1)).toEqual(history);
   expect(s.story().ending).toBe(ended.ending);
+});
+
+test("主动收尾使用当下选中的作者，重写终章沿用存档中的选择",async()=>{
+  const s=setup();
+  const grok=vi.fn(async()=>({content:JSON.stringify({text:"戏散了。",effects})}));
+  s.providers.find(p=>p.id==="grok")!.client={chat:grok};
+  await s.play();
+  expect(s.story().provider).toBe("deepseek");
+  await s.play({finish:true,provider:"grok"});
+  await s.play({runId:s.story().runId,regenerate:2});
+  expect(grok).toHaveBeenCalledTimes(2);
+  expect(s.chat).toHaveBeenCalledTimes(1);
+  expect(s.story().turns).toHaveLength(2);
+  expect(s.story().turns[1]).toMatchObject({ending:"玩家主动收尾",provider:"grok",text:"戏散了。"});
 });
