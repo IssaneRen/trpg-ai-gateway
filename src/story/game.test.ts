@@ -36,7 +36,7 @@ test("旧版六回合结局可续玩，可以主动收尾和重开，其他账�
   await expect(s.play()).rejects.toMatchObject({statusCode:409});
   await s.play({restart:true});expect(s.story().turns).toEqual([]);
 });
-test.each([[3,30],[0,50]])("每项增量 %i 时正常结局出现在第 %i 回合",async(points,last)=>{
+test.each([[3,15],[0,20]])("每项增量 %i 时正常结局出现在第 %i 回合",async(points,last)=>{
   const s=setup(points);
   for(let n=1;n<=last;n++){
     await s.play();
@@ -435,9 +435,9 @@ test.each([
   {id:"encore",values:{man:80,cen:80,thrill:59},change:{man:0,cen:0,thrill:0},won:false},
   {id:"encore",values:{man:80,cen:79,thrill:60},change:{man:0,cen:0,thrill:0},won:false},
   {id:"encore",values:{man:80,cen:80,thrill:59},change:{man:0,cen:0,thrill:1},won:true}
-])("第30轮按本剧的全部条件判定 $id $values $won",async({id,values,change,won})=>{
+])("第15轮按本剧的全部条件判定 $id $values $won",async({id,values,change,won})=>{
   const s=setup();
-  const history=Array.from({length:29},()=>({action:"继续",text:"已经发生的事",choices:[],score:{progress:40,closure:30,consequences:30},rating:{values}}));
+  const history=Array.from({length:14},()=>({action:"继续",text:"已经发生的事",choices:[],score:{progress:40,closure:30,consequences:30},rating:{values}}));
   insertRun(s.db,"a",id,"new-goal","previous",JSON.stringify(history),null);
   const json=(data:unknown)=>({content:JSON.stringify(data)});
   s.chat.mockResolvedValueOnce(json({text:"事情有了进展。",choices:["走","留","问"],progress:0,closure:0,consequences:0,trigger:"",effects:{...change,reason:"实际行动"}}));
@@ -470,13 +470,28 @@ test("找到黄姨能跨回合保存，重写发现回合或另开一局独立�
   expect(current().goal?.discovered).toBe(false);
 });
 
-test("第50轮仍未找到人时按未达标结算，不凭成熟度补发目标",async()=>{
+test("第20轮仍未找到人时按未达标结算，不凭成熟度补发目标",async()=>{
   const s=setup();
-  insertRun(s.db,"a","room-bell","last","old",JSON.stringify(Array.from({length:49},()=>({text:"听见动静",action:"询问",choices:[],rating:{values:{suspense:60}}}))),null);
+  insertRun(s.db,"a","room-bell","last","old",JSON.stringify(Array.from({length:19},()=>({text:"听见动静",action:"询问",choices:[],rating:{values:{suspense:60}}}))),null);
   s.chat.mockResolvedValueOnce({content:JSON.stringify({text:"仍然没有找到她。",choices:[],progress:0,consequences:0,closure:0,trigger:"",effects:{suspense:0,goalFound:0,reason:"只有线索"}})});
   s.chat.mockResolvedValueOnce({content:JSON.stringify({text:"值班的人接下了寻找她的事。"})});
   const run=(await s.game.play("a",{story:"room-bell",runId:"last",revision:"old",action:"查看交班记录"},()=>{}))[0];
-  expect(run.ending).toBe("达到第 50 回合");
+  expect(run.ending).toBe("达到 20 回合上限");
   expect(run.goal?.discovered).toBe(false);
   expect(JSON.parse(s.chat.mock.lastCall![0].messages[1].content).目标结果).toBe("条件尚未全部满足");
+});
+
+test("超过新上限的旧局在下次行动收尾，重写终章保留此前全部回合",async()=>{
+  const s=setup(0);
+  s.seed(25);
+  const history=s.story().turns;
+  await s.play();
+  const ended=s.story();
+  expect(ended.turns.slice(0,-1)).toEqual(history);
+  expect(ended.ending).toBe("达到 20 回合上限");
+  await expect(s.play()).rejects.toMatchObject({statusCode:409});
+  await s.play({runId:ended.runId,regenerate:26});
+  expect(s.story().turns).toHaveLength(26);
+  expect(s.story().turns.slice(0,-1)).toEqual(history);
+  expect(s.story().ending).toBe(ended.ending);
 });

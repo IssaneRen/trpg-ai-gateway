@@ -13,7 +13,8 @@ import { stories, type StoryGoal } from "./stories.js";
 export type Score = { progress:number; consequences:number; closure:number };
 export type Turn = { discovered?:boolean; at?:string; rating?:Rating; action:string; text:string; choices:string[]; score?:Score; ending?:string; provider?:string; preference?:string };
 const initial: Score = {progress:0, consequences:0, closure:0};
-const limit = 50;
+const earliestEndingRound = 15;
+const limit = 20;
 const fictionSkill=matter(readFileSync(new URL("../../skills/story-fiction/SKILL.md",import.meta.url),"utf8")).content.trim();
 if(!fictionSkill) throw Error("文游写作 skill 为空");
 type EnabledModel = ModelOption & {client:AiProvider};
@@ -92,9 +93,9 @@ function chapter(previous:Score, round:number, result:StoryReply, previousValues
   const rating=applyRating(previousValues,effects,false,rules);
   let ending="";
   if(result.trigger.trim()) ending="触发雷点："+result.trigger.trim();
-  else if(round>=30 && goal && goalMet(goal,rating.values,discovered)) ending="达成目标："+goal.title;
-  else if(round>=limit) ending="达到第 50 回合";
-  else if(!goal && round>=30 && score.progress+score.consequences+score.closure>=80) ending="剧情成熟度达到 80 分";
+  else if(round>=earliestEndingRound && goal && goalMet(goal,rating.values,discovered)) ending="达成目标："+goal.title;
+  else if(round>=limit) ending="达到 "+limit+" 回合上限";
+  else if(!goal && round>=earliestEndingRound && score.progress+score.consequences+score.closure>=80) ending="剧情成熟度达到 80 分";
   if(!ending && !choices.length) reject(502,"模型未生成可选行动，请重试。");
   if(!ending && new Set(choices.map((choice:string)=>choice.trim())).size!==3) reject(502,"需要三个不同的行动选项");
   return {score,text,choices,ending,rating,discovered};
@@ -133,7 +134,7 @@ export class StoryGame {
       const route=this.order(story.id);
       // Before routes existed, DeepSeek was the default for every story.
       const saved=last?.preference ?? (last?.provider==="deepseek" ? "" : last?.provider);
-      return {...story,...(goal ? {goal:{title:goal.title,minimums:goal.minimums,discovery:goal.discovery?.label,discovered:turns.some(t=>t.discovered)}} : {}),runId:row ? String(row.runId) : null,number:Number(row?.number ?? 0),runCount:count,limit,rules,legacyLabels:labels(story.id),labels:dimensionLabels(dimensions),values:valuesFor(dimensions,last?.rating?.values),revision:String(row?.revision ?? ""),turns,score:last?.score ?? initial,
+      return {...story,...(goal ? {goal:{title:goal.title,minimums:goal.minimums,discovery:goal.discovery?.label,discovered:turns.some(t=>t.discovered)}} : {}),runId:row ? String(row.runId) : null,number:Number(row?.number ?? 0),runCount:count,earliestEndingRound,limit,rules,legacyLabels:labels(story.id),labels:dimensionLabels(dimensions),values:valuesFor(dimensions,last?.rating?.values),revision:String(row?.revision ?? ""),turns,score:last?.score ?? initial,
         ending:last?.ending ?? "",provider:route.find(p=>p.id===saved)?.id ?? route[0].id};
     });
   }
@@ -171,7 +172,7 @@ export class StoryGame {
     this.busy.add(owner);
     try {
       if(!fresh) {
-        if(!rewrite && (story.ending || story.turns.length>=limit)) reject(409,"本局已完结。");
+        if(!rewrite && story.ending) reject(409,"本局已完结。");
         const finish=rewrite ? rewrite.ending==="玩家主动收尾" : body.finish===true;
         const action=finish ? "在这里为故事收尾" : rewrite?.action ?? body.action;
         if(typeof action!=="string" || !action.trim() || action.length>360) reject(400,"请输入 1 至 360 字的行动。");
@@ -218,7 +219,7 @@ export class StoryGame {
           ...(setting.privateOpening ? {私下背景:{开场知情人:setting.privateOpening.knownBy,事实:setting.privateOpening.text,
             使用条件:"其他人物只从本局当面听到或看到的事出发。怀疑可以问出缘由；提及隐情里的地点、经过或当事人，需要本局先有她获知该细节的具体事件。"}} : {}),
           历史:history,
-          状态名称:story.labels,当前状态:story.values,回合:round,本回合行动:action.trim(),
+          状态名称:story.labels,当前状态:story.values,回合:round,最早常规收尾回合:earliestEndingRound,回合上限:limit,本回合行动:action.trim(),
           行动来源:finish ? "主动收尾" : offered.includes(action.trim()) ? "选择菜单中的这一个行动" : "玩家亲自写的行动与意图",
           ...(delivery ? {本轮对白提醒:delivery} : {}),
           ...(waitsForReply.test(action.trim()) ? {停笔位置:"玩家把话交给对方了。直接从对方开口或做决定写起。让玩家听完就知道对方怎么想。即使回答是暂时没想好，也用她平时说话的口气说出来，到这里交回下一步。"} : {})};
