@@ -624,7 +624,7 @@ export function createApp(config: RuntimeConfig = loadRuntimeConfig(), options: 
         };
         const user = identity();
         fuTables ??= new (await import("./writing/fu-table.js")).FuTables(store.db);
-        const route = /^\/api\/writing\/tables(?:\/([a-z0-9._-]{1,64})(\/members|\/archives(?:\/[1-9][0-9]*)?)?)?$/.exec(url.pathname);
+        const route = /^\/api\/writing\/tables(?:\/([a-z0-9._-]{1,64})(\/members|\/assets(?:\/[a-f0-9-]{36})?|\/archives(?:\/[1-9][0-9]*)?)?)?$/.exec(url.pathname);
         if (!route) reject(404, "共写桌不存在");
         const [, owner, resource] = route;
         const method = request.method;
@@ -633,7 +633,22 @@ export function createApp(config: RuntimeConfig = loadRuntimeConfig(), options: 
         else if (!owner && method === "POST") fuTables.create(user);
         else if (owner) {
           const rev = fuTables.check(owner, user);
-          if (resource?.startsWith("/archives")) {
+          if (resource?.startsWith("/assets")) {
+            const id = resource.split("/")[2];
+            if (method === "GET" && id) {
+              const image = fuTables.asset(owner, user, id);
+              writeBinary(response, 200, image.data, {
+                ...corsHeaders, "content-type": image.mime, "cache-control": "private, no-store",
+                "x-content-type-options": "nosniff", "content-security-policy": "default-src 'none'",
+              });
+              return;
+            } else if (method === "GET") result = fuTables.assets(owner, user);
+            else if (method === "POST" && !id) {
+              const bytes = await readBoundedBody(request, fuTables.maxImageBytes);
+              result = fuTables.uploadAsset(owner, identity(), url.searchParams.get("name") || "", bytes);
+            } else if (method === "DELETE" && id) fuTables.removeAsset(owner, user, id);
+            else reject(405, "不支持的操作");
+          } else if (resource?.startsWith("/archives")) {
             const episode = resource.split("/")[2];
             if (method === "GET") result = episode ? fuTables.archive(owner, Number(episode)) : fuTables.archives(owner);
             else if (method === "POST" && !episode) {

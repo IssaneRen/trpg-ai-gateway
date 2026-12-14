@@ -477,6 +477,66 @@ async function withServer<T>(
 }
 
 describe("FU shared writing desks", () => {
+  it("isolates shared images and enforces the per-desk, per-uploader quota atomically", async () => {
+    const { Accounts } = await import("./auth/accounts.js");
+    const fixture = createFixture();
+    try {
+      const accounts = await Accounts.open(fixture.config);
+      const [owner, member, other] = await Promise.all(["gm", "bob", "eve"].map(async id => {
+        await accounts.create(id, id, "test-password");
+        return { cookie: "__Host-issane=" + await accounts.login(id, "test-password"), "x-fu-account": id };
+      }));
+      accounts.db.close();
+      const desks = "/api/writing/tables";
+      const path = desks + "/gm/assets";
+      const mb = 1024 * 1024;
+      const png = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=", "base64");
+      const full = Buffer.alloc(mb);
+      png.copy(full);
+      let id = "";
+      await withServer(fixture.config, new FakeProvider(), async base => {
+        for (const headers of [owner, member])
+          expect((await fetch(base + desks, { method:"POST", headers })).status).toBe(200);
+        const invite = (ids: string[]) => fetch(base + desks + "/gm/members", {
+          method: "PUT", headers: owner, body: JSON.stringify(ids),
+        });
+        await invite(["bob", "eve"]);
+        const post = (body: BodyInit, headers = member, url = path) =>
+          fetch(base + url + "?name=port.png", { method: "POST", headers, body });
+        expect((await post("<svg/>")).status).toBe(400);
+        expect((await post(Buffer.concat([full, png]))).status).toBe(413);
+        id = (await (await post(full)).json()).id;
+        const image = path + "/" + id;
+        expect((await fetch(base + image)).status).toBe(401);
+        expect((await fetch(base + image, { method:"DELETE", headers:other })).status).toBe(403);
+        expect((await fetch(base + image.replace("/gm/", "/bob/"), { headers:member })).status).toBe(404);
+        for (let n = 1; n < 79; n++) expect((await post(full)).status).toBe(200);
+        const race = await Promise.all([post(full), post(full)]);
+        expect(race.map(r => r.status).sort()).toEqual([200, 413]);
+        expect((await post(png)).status).toBe(413);
+        expect((await post(png, owner)).status).toBe(200);
+        expect((await post(png, member, desks + "/bob/assets")).status).toBe(200);
+        const list = await (await fetch(base + path, { headers:member })).json();
+        expect(list.used).toBe(80 * mb);
+        expect(list.items).toHaveLength(81);
+        expect(list.items[0]).not.toHaveProperty("data");
+        expect((await fetch(base + path + "/" + list.items[1].id, { method:"DELETE", headers:member })).status).toBe(200);
+        expect((await post(full)).status).toBe(200);
+        await invite([]);
+        expect((await fetch(base + image, { headers:member })).status).toBe(403);
+        expect((await post(png)).status).toBe(403);
+        expect((await (await fetch(base + desks + "/gm", { headers:owner })).json()).rev).toBe(0);
+      });
+      await withServer(fixture.config, new FakeProvider(), async base => {
+        const url = base + path + "/" + id;
+        const image = await fetch(url, { headers:owner });
+        expect(image.headers.get("content-type")).toBe("image/png");
+        expect(Buffer.from(await image.arrayBuffer()).equals(full)).toBe(true);
+        expect((await fetch(url, { method:"DELETE", headers:owner })).status).toBe(200);
+      });
+    } finally { rmSync(fixture.root, { recursive:true, force:true }); }
+  }, 20000);
+
   it("freezes synced drafts, serializes competing saves and limits updates to the latest session", async () => {
     const { Accounts } = await import("./auth/accounts.js");
     const Y = await import("yjs");
