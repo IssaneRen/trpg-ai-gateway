@@ -35,12 +35,30 @@ function music(v: unknown, allowTier = false) {
   if (!(allowTier && value === "tier") && !/^(audrey|klein|carter|san|a|b|c|d|synth|silent)$/.test(value)
     && !/^data:audio\/[\w.+-]+;base64,[A-Za-z0-9+/]+=*$/.test(value)) invalid();
 }
+// 与工作室的原配乐目录一致。服务端独立计算实际使用的节拍和锁版快照。
+const originalBpm = new Map([["audrey",128],["klein",105],["carter",105],["san",92]]);
+function playbackSettings(settings: Obj, script: Obj): Obj {
+  if (settings.format !== "kline") {
+    if (script.score !== undefined || script.scoreId !== undefined) invalid();
+    return settings;
+  }
+  const original = id(script.scoreId ?? script.id);
+  const bpm = originalBpm.get(original);
+  if (script.scoreId !== undefined && (!bpm || script.scoreId === null)) invalid();
+  if (script.score !== undefined) {
+    const score = obj(script.score);
+    music(score.music);
+    return {...settings, music:score.music, bpm:num(score.bpm,30,300)};
+  }
+  return bpm ? {...settings, music:original, bpm} : settings;
+}
+
 export function validate(config: Obj) {
   id(config.id);
   str(config.name,120,true);
   const map = config.format === "map";
   if (!map && config.format !== "kline") invalid();
-  const bpm = num(config.bpm,30,300);
+  num(config.bpm,30,300);
   music(config.music,map);
   str(config.header,200);
   str(config.footer,400);
@@ -85,6 +103,8 @@ export function validate(config: Obj) {
         for (const coord of list(point,2,2)) num(coord,0,1000);
       }
     }
+    const active = playbackSettings(config,s);
+    const bpm = num(s.lock ? obj(obj(s.lock).settings).bpm : active.bpm,30,300);
     if (beats * 60 / bpm > 600) reject(400,"单个视频最长 10 分钟");
   }
 }
@@ -120,7 +140,7 @@ export class VideoStudio {
     validate(config);
     const key = id(config.id);
     const format = str(config.format,10);
-    const { scripts, ...settings } = config;
+    const { scripts, ...defaults } = config;
     const rows = (scripts as unknown[]).map(obj);
     this.db.exec("BEGIN IMMEDIATE");
     try {
@@ -140,6 +160,7 @@ export class VideoStudio {
         const lock = obj(body.lock);
         const s = rows.find(r=>r.id===lock.scriptId);
         if (!s || s.lock) reject(409,"脚本不存在或已锁版");
+        const settings = playbackSettings(defaults,s);
         const digest = createHash("sha256").update(JSON.stringify({settings,script:s})).digest("hex");
         if (lock.digest !== digest || !/^[a-f0-9]{64}$/.test(str(lock.videoHash,64)))
           reject(409,"脚本或配置已更改，请重新生成视频");

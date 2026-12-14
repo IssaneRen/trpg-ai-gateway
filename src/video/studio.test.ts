@@ -55,6 +55,25 @@ it("requires site sessions, protects presets and binds immutable cuts to their s
     expect((await call(admin,{config:{...saved,scripts:[copy]},revision:1})).status).toBe(409);
     expect((await call(admin,{config:{...saved,bpm:150,scripts:[...saved.scripts,copy]},revision:1})).status).toBe(200);
     expect((await (await call(viewer)).json()).docs[0].config.scripts[0].lock.settings.bpm).toBe(120);
+    const klein = {...script,id:"klein"};
+    const tuned = {...script,id:"tuned",scoreId:"klein",score:{music:"san",bpm:112}};
+    const saveScore = (revision:number, current:typeof config, row:typeof script, music:string,bpm:number) => {
+      const digest=createHash("sha256").update(JSON.stringify({settings:{...settings,music,bpm},script:row})).digest("hex");
+      return call(admin,{config:current,revision,lock:{...lock,scriptId:row.id,digest}});
+    };
+    const scores={...saved,scripts:[...saved.scripts,klein,tuned]};
+    for (const score of [{music:"tier",bpm:105},{music:"klein",bpm:0},{music:"unknown",bpm:105}]) {
+      const invalid={...scores,scripts:[...saved.scripts,{...klein,score}]};
+      expect((await call(admin,{revision:2,config:invalid})).status).toBe(400);
+    }
+    expect((await saveScore(2,scores,klein,"silent",120)).status).toBe(409);
+    const original=await saveScore(2,scores,klein,"klein",105);
+    expect(original.status).toBe(200);
+    const after=(await original.json()).docs[0].config;
+    expect(after.scripts[1].lock.settings).toMatchObject({music:"klein",bpm:105});
+    const manual=await saveScore(3,after,tuned,"san",112);
+    expect(manual.status).toBe(200);
+    expect((await manual.json()).docs[0].config.scripts[2].lock.settings).toMatchObject({music:"san",bpm:112});
     accounts.logout(admin);
     expect((await call(admin,payload)).status).toBe(401);
   }finally{
