@@ -108,5 +108,5 @@ export async function readReportImage(
   }
   if (!referenced && !session?.isKeeper) reject(404, "资源不存在");
   if (restricted && !granted) reject(session ? 403 : 401, "需要战报授权");
-  return contents(join(root, path));
+  return { bytes: await contents(join(root, path)), cacheable: referenced && !restricted };
 }

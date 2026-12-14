@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { existsSync, readlinkSync } from "node:fs";
 import { readReport, readReportImage, readWikiIndex } from "./content/report-access.js";
 import { ModuleDiary } from "./modules/diary.js";
@@ -802,9 +803,22 @@ export function createApp(config: RuntimeConfig = loadRuntimeConfig(), options: 
             corsHeaders,
           );
         } else {
-          const image = await readReportImage(root, url.pathname, session);
+          const { bytes: image, cacheable } = await readReportImage(root, url.pathname, session);
+          // 每次复用前重新核对战报权限。受限图始终禁止缓存。
+          const cacheHeaders: Record<string, string> = {};
+          if (cacheable) {
+            const tag = '"' + createHash("sha256").update(image).digest("base64url") + '"';
+            cacheHeaders["cache-control"] = "private, no-cache";
+            cacheHeaders.etag = tag;
+            if (request.headers["if-none-match"]?.split(",").some(value => value.trim().replace(/^W\//, "") === tag)) {
+              response.writeHead(304, cacheHeaders);
+              response.end();
+              return;
+            }
+          }
           const extension = url.pathname.split(".").pop()?.toLowerCase();
           writeBinary(response, 200, image, {
+            ...cacheHeaders,
             "content-type":
               "image/" + (extension === "jpg" ? "jpeg" : extension),
             "x-content-type-options": "nosniff",

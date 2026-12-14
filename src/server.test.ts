@@ -1534,6 +1534,7 @@ describe("统一账号", () => {
     writeFileSync(join(fixture.contentRootDir, "wiki/index.json"), JSON.stringify({entries:[{
       relatedEntryIds:["visible","restricted"], relatedEntryAccess:[{entryId:"restricted",playerIds:["pl.cici"]}]
     }]}));
+    const publicPath = "/blog/images/report-day/cover.jpg";
     const path = "/blog/images/report-day/detail.jpg";
     const doc = { content: [{ type: "secret-panel", playerIds: ["pl.cici"], blocks: [
       { type: "image", src: path }, { type: "secret-inline", playerIds: [], text: "仅管理员" },
@@ -1542,7 +1543,22 @@ describe("统一账号", () => {
     writeFileSync(join(fixture.contentRootDir, "wiki/entities/entries/report.day.json"), JSON.stringify(doc));
     mkdirSync(join(fixture.contentRootDir,"blog/images/report-day"),{recursive:true});
     writeFileSync(join(fixture.contentRootDir,path),"image");
+    const ref = join(fixture.contentRootDir, "wiki/entities/entries/cover.json");
+    writeFileSync(ref, JSON.stringify({ type: "image", src: publicPath }));
+    writeFileSync(join(fixture.contentRootDir,publicPath),"image");
     await withServer(fixture.config, new FakeProvider(), async base => {
+      const cover = await fetch(base + publicPath);
+      expect(cover.headers.get("cache-control")).toBe("private, no-cache");
+      const etag = cover.headers.get("etag")!;
+      expect(etag).toBeTruthy();
+      const recheck = () => fetch(base + publicPath, { headers: { "if-none-match": etag } });
+      const hit = await recheck();
+      expect(hit.status).toBe(304);
+      expect(await hit.text()).toBe("");
+      writeFileSync(join(fixture.contentRootDir,publicPath),"changed");
+      expect((await recheck()).status).toBe(200);
+      writeFileSync(ref, JSON.stringify({ type: "secret-panel", blocks: [{ type: "image", src: publicPath }] }));
+      expect((await recheck()).status).toBe(401);
       const entry = base + "/wiki/entities/entries/report.day.json";
       const index = await fetch(base + "/wiki/index.json");
       expect((await index.json()).entries[0].relatedEntryIds).toEqual(["visible"]);
@@ -1559,7 +1575,9 @@ describe("统一账号", () => {
         const body = await (await fetch(entry,{headers})).text();
         expect(body.includes("detail.jpg")).toBe(granted);
         expect(body).not.toContain("仅管理员");
-        expect((await fetch(base+path,{headers})).status).toBe(granted ? 200 : 403);
+        const restricted = await fetch(base+path,{headers});
+        expect(restricted.status).toBe(granted ? 200 : 403);
+        expect(restricted.headers.get("cache-control")).toContain("no-store");
       }
     });
   });

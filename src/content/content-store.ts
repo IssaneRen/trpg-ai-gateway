@@ -14,6 +14,7 @@ import { cp, mkdir, readdir, readFile, rename, rm, writeFile } from "node:fs/pro
 import { tmpdir } from "node:os";
 import { basename, dirname, extname, join, posix, relative, resolve, sep } from "node:path";
 import matter from "gray-matter";
+import { measureCover, validSize } from "./cover-sizes.js";
 import { strFromU8, strToU8, unzipSync, zipSync } from "fflate";
 import type {
   BlogPostDocument,
@@ -76,6 +77,7 @@ function toBlogDocument(id: string, raw: string): BlogPostDocument {
     id: actualId,
     title: requireString(data.title, "博客标题"),
     cover: normalizedStringArray(data.cover),
+    coverSizes: Array.isArray(data.coverSizes) ? data.coverSizes.map(validSize) : undefined,
     tags: normalizedStringArray(data.tags) ?? [],
     players: normalizedStringArray(data.players),
     renderMode,
@@ -97,6 +99,7 @@ function serializeBlog(document: BlogPostDocument): string {
     updatedAt: document.updatedAt
   };
   if (document.cover) frontmatter.cover = document.cover;
+  if (document.cover?.length && Array.isArray(document.coverSizes)) frontmatter.coverSizes = document.coverSizes.map(validSize);
   if (document.players) frontmatter.players = document.players;
   if (document.wikiEntryId) frontmatter.wikiEntryId = document.wikiEntryId;
   return matter.stringify(markdown, frontmatter);
@@ -577,7 +580,7 @@ export class ContentStore {
       const wikiIndex = readJson<unknown>(join(stage, "wiki", "index.json"));
       if (!Array.isArray(blogIndex)) throw new Error("博客索引必须是数组");
       if (!wikiIndex || typeof wikiIndex !== "object") throw new Error("Wiki 索引必须是对象");
-      await this.rebuildBlogIndex(join(stage, "blog"));
+      await this.rebuildBlogIndex(join(stage, "blog"), join(stage, "uploads"));
       await this.rebuildWikiIndex(join(stage, "wiki"));
 
       const backup = await this.exportZip();
@@ -605,12 +608,29 @@ export class ContentStore {
     }
   }
 
-  private async rebuildBlogIndex(blogRoot = this.blogRoot): Promise<void> {
+  async rebuildBlogIndex(blogRoot = this.blogRoot, uploadRoot = this.options.uploadRootDir): Promise<void> {
     const postsDirectory = join(blogRoot, "posts");
     await mkdir(postsDirectory, { recursive: true });
     const posts: BlogPostSummary[] = [];
     for (const fileName of (await readdir(postsDirectory)).filter((name) => name.endsWith(".md")).sort()) {
-      posts.push(blogSummary(toBlogDocument(basename(fileName, ".md"), await readFile(join(postsDirectory, fileName), "utf-8"))));
+      const file = join(postsDirectory, fileName);
+      const raw = await readFile(file, "utf-8");
+      const doc = toBlogDocument(basename(fileName, ".md"), raw);
+      const sizes = doc.cover?.length ? await Promise.all(doc.cover.map((src, i) =>
+        measureCover(src, doc.coverSizes?.[i], blogRoot, uploadRoot, this.options.publicUploadBaseUrl)
+      )) : undefined;
+      if (!isDeepStrictEqual(doc.coverSizes, sizes)) {
+        const parsed = matter(raw);
+        const fields = { ...parsed.data };
+        if (sizes) fields.coverSizes = sizes;
+        else delete fields.coverSizes;
+        // 首次回填保留原文、注释和时间字段的字节内容。
+        writeFileAtomic(file, sizes && !("coverSizes" in parsed.data) && /^---\r?\n/.test(raw)
+          ? raw.replace(/^---(\r?\n)/, `---$1coverSizes: ${JSON.stringify(sizes)}$1`)
+          : matter.stringify(parsed.content, fields));
+        doc.coverSizes = sizes;
+      }
+      posts.push(blogSummary(doc));
     }
     posts.sort((left, right) => new Date(right.createdAt).getTime() - new Date(left.createdAt).getTime());
     writeFileAtomic(join(blogRoot, "index.json"), `${JSON.stringify(posts, null, 2)}\n`);

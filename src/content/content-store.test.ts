@@ -60,6 +60,31 @@ function exampleWikiEntry(id = "loc.test") {
 }
 
 describe("ContentStore", () => {
+  it("persists measured cover sizes in document order through saves and archive imports", async () => {
+    const fixture = createStore();
+    const src = "/blog/images/report-covers/tall.gif";
+    const image = Buffer.from("R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==", "base64");
+    image.writeUInt16LE(300, 6);
+    image.writeUInt16LE(500, 8);
+    mkdirSync(join(fixture.contentRootDir, "blog/images/report-covers"), { recursive:true });
+    writeFileSync(join(fixture.contentRootDir, src), image);
+    writeFileSync(join(fixture.uploadRootDir, "cover.gif"), image);
+    const post = await fixture.store.saveBlog({
+      id: "covers", title: "封面", tags: [], renderMode: "markdown", markdown: "text",
+      createdAt: "2026-09-01", updatedAt: "2026-09-01",
+      cover: [src, "/content-assets/cover.gif", "https://example.org/a?w=4&h=3&fit=crop", "/blog/images/missing.png"],
+    });
+    const expected = [{width:300,height:500},{width:300,height:500},{width:4,height:3},null];
+    expect(post.coverSizes).toEqual(expected);
+    const imported = createStore();
+    await imported.store.importZip(await fixture.store.exportZip());
+    expect((await imported.store.readBlog("covers")).coverSizes).toEqual(expected);
+    expect((await imported.store.getOverview()).blogs[0].coverSizes).toEqual(expected);
+    const changed = await fixture.store.saveBlog({ ...post, cover: [post.cover![2], src] });
+    expect(changed.coverSizes).toEqual([expected[2], expected[0]]);
+    expect((await fixture.store.saveBlog({ ...changed, cover: [] })).coverSizes).toBeUndefined();
+  });
+
   it("saves a blog document and regenerates the public index", async () => {
     const fixture = createStore();
     await fixture.store.saveBlog({

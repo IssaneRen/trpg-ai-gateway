@@ -1,7 +1,10 @@
+export interface CoverSize { width: number; height: number }
+
 export interface BlogPostDocument {
   id: string;
   title: string;
   cover?: string[];
+  coverSizes?: (CoverSize | null)[];
   tags: string[];
   players?: string[];
   renderMode: "markdown" | "wiki";
