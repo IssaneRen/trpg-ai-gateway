@@ -30,6 +30,16 @@ export function redact(value: Json, session?: AuthSession): Json {
           blocks: [],
         };
   }
+  if (Array.isArray(value.relatedEntryAccess) && !session?.isKeeper) {
+    const hidden = new Set<Json>();
+    for (const rule of value.relatedEntryAccess) {
+      if (rule && typeof rule === "object" && !Array.isArray(rule) && !allowed(rule, session))
+        hidden.add(rule.entryId);
+    }
+    value = { ...value, relatedEntryAccess: [] };
+    if (Array.isArray(value.relatedEntryIds))
+      value.relatedEntryIds = value.relatedEntryIds.filter(id => !hidden.has(id));
+  }
   return Object.fromEntries(
     Object.entries(value).map(([key, field]) => [key, redact(field, session)]),
   );
@@ -43,12 +53,16 @@ async function contents(path: string) {
     throw error;
   }
 }
+export async function readWikiIndex(root: string, session?: AuthSession) {
+  const bytes = await contents(join(root, "wiki/index.json"));
+  return redact(JSON.parse(bytes.toString("utf8")), session);
+}
 export async function readReport(
   root: string,
   name: string,
   session?: AuthSession,
 ) {
-  if (!/^report\.[a-z0-9._-]+\.json$/i.test(name)) reject(404, "资源不存在");
+  if (!/^[a-z0-9][a-z0-9._-]*\.json$/i.test(name)) reject(404, "资源不存在");
   const bytes = await contents(join(root, "wiki/entities/entries", name));
   return redact(JSON.parse(bytes.toString("utf8")), session);
 }
@@ -84,7 +98,7 @@ export async function readReportImage(
   }
   const directory = join(root, "wiki/entities/entries");
   for (const name of await readdir(directory)) {
-    if (/^report\..+\.json$/i.test(name)) {
+    if (/\.json$/i.test(name)) {
       inspect(
         JSON.parse((await contents(join(directory, name))).toString("utf8")),
         false,
@@ -92,7 +106,7 @@ export async function readReportImage(
       );
     }
   }
-  if (path.startsWith("/blog/images/report-uploads/") && !referenced && !session?.isKeeper) reject(404, "资源不存在");
+  if (!referenced && !session?.isKeeper) reject(404, "资源不存在");
   if (restricted && !granted) reject(session ? 403 : 401, "需要战报授权");
   return contents(join(root, path));
 }

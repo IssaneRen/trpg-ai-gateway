@@ -46,7 +46,7 @@ export class Accounts {
         ) {
           db.prepare(
             "INSERT OR IGNORE INTO accounts(id,nickname,role,password) VALUES(?,?,'registered',?)",
-          ).run(pl.playerId, pl.displayName, await hash("123456"));
+          ).run(pl.playerId, pl.displayName, await hash(randomBytes(32).toString("hex")));
         }
       }
       return new Accounts(db);
@@ -140,6 +140,7 @@ export class Accounts {
     )
       reject(400, "头像格式或大小不合适");
     if (body.password) {
+      if (typeof body.password !== "string" || body.password.trim().length < 8) reject(400, "密码至少 8 位");
       const key = await hash(body.password);
       this.db
         .prepare(

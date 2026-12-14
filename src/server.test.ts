@@ -37,7 +37,7 @@ const config: RuntimeConfig = {
     adminQqIds: []
   }
 };
-const keeperToken = ["kp", "114514"].join("");
+const keeperToken = "fixture-keeper-token";
 
 class FakeProvider implements AiProvider {
   calls: ProviderChatRequest[] = [];
@@ -1437,8 +1437,41 @@ describe("createApp auth and npc chat APIs", () => {
 });
 
 describe("统一账号", () => {
+  async function seedPlayers(config: RuntimeConfig) {
+    const { Accounts } = await import("./auth/accounts.js");
+    const db = await Accounts.open({ ...config, tokenHashRecords: [] });
+    for (const p of config.tokenHashRecords.filter(p => !p.isKeeper))
+      await db.create(p.playerId, p.displayName, "fixture-password");
+    db.db.close();
+  }
+
+  it("自助注册仅限新普通账号，统计仅限管理员", async () => {
+    const fixture = createFixture();
+    await withServer(fixture.config, new FakeProvider(), async base => {
+      const post = (id: string, password="fixture-password") => fetch(base + "/api/account/register", {
+        method: "POST", headers: {"content-type":"application/json"},
+        body: JSON.stringify({id, nickname:"读者", password, role:"admin", isKeeper:true})
+      });
+      const stats = base + "/api/admin/audit?view=visits&days=1";
+      expect((await fetch(stats)).status).toBe(401);
+      expect((await post("reader", "short")).status).toBe(400);
+      expect((await post("pl.cici")).status).toBe(400);
+      expect((await post("Admin")).status).toBe(409);
+      const result = await post("Reader");
+      expect(result.status).toBe(200);
+      const headers = {cookie:result.headers.get("set-cookie")!.split(";")[0]};
+      expect(await (await fetch(base+"/api/account/me",{headers})).json()).toMatchObject({id:"reader",role:"registered"});
+      expect((await post("READER")).status).toBe(409);
+      expect((await fetch(stats,{headers})).status).toBe(403);
+      expect((await fetch(base+"/api/account/keeper",{headers})).status).toBe(403);
+      for(let i=0;i<5;i++) await post("admin");
+      expect((await post("another")).status).toBe(429);
+    });
+  });
+
   it("按旧 PL 身份登录，区分访客与管理员，重启不会重置密码或恢复删号", async () => {
     const fixture = createFixture();
+    await seedPlayers(fixture.config);
     const account = "/api/account";
     const json = { "content-type": "application/json" };
     let cookie = "";
@@ -1447,8 +1480,8 @@ describe("统一账号", () => {
       const post = (path: string, body: unknown, headers: Record<string, string> = {}) =>
         fetch(base + account + path, { method: "POST", headers: { ...json, ...headers }, body: JSON.stringify(body) });
       expect((await fetch(base + account + "/keeper")).status).toBe(401);
-      expect((await post("/login", { id: "kp", password: "123456" })).status).toBe(401);
-      const logged = await post("/login", { id: "pl.cici", password: "123456" });
+      expect((await post("/login", { id: "kp", password: "fixture-password" })).status).toBe(401);
+      const logged = await post("/login", { id: "pl.cici", password: "fixture-password" });
       const header = logged.headers.get("set-cookie")!;
       expect(header).toContain("HttpOnly");
       expect(header).toContain("Secure");
@@ -1471,18 +1504,18 @@ describe("统一账号", () => {
       const chat = await fetch(base + "/api/chat", { method: "POST", headers: { ...json, cookie }, body: JSON.stringify({ npcId: "char.claire", message: "个人会话" }) });
       expect(chat.status).toBe(200);
       expect(await (await get("/api/chat/history?npcId=char.claire")).text()).toContain("个人会话");
-      const other = (await post("/login", { id: "pl.leina", password: "123456" })).headers.get("set-cookie")!.split(";")[0];
+      const other = (await post("/login", { id: "pl.leina", password: "fixture-password" })).headers.get("set-cookie")!.split(";")[0];
       expect(await (await fetch(base + "/api/chat/history?npcId=char.claire", {headers:{cookie:other}})).text()).not.toContain("个人会话");
-      expect((await edit({ nickname: "新昵称", avatar: "", password: "changed" })).status).toBe(200);
+      expect((await edit({ nickname: "新昵称", avatar: "", password: "changed-password" })).status).toBe(200);
       expect((await get(account + "/me")).status).toBe(401);
       expect((await fetch(base + account + "/users/pl.leina", { method: "DELETE", headers: { cookie: kp } })).status).toBe(200);
       expect((await fetch(base + account + "/me", { headers: { cookie: other } })).status).toBe(401);
     });
     await withServer(fixture.config, new FakeProvider(), async base => {
       const login = (id: string, password: string) => fetch(base + account + "/login", { method: "POST", headers: json, body: JSON.stringify({ id, password }) });
-      expect((await login("pl.leina", "123456")).status).toBe(401);
-      expect((await login("pl.cici", "123456")).status).toBe(401);
-      expect((await login("pl.cici", "changed")).status).toBe(200);
+      expect((await login("pl.leina", "fixture-password")).status).toBe(401);
+      expect((await login("pl.cici", "fixture-password")).status).toBe(401);
+      expect((await login("pl.cici", "changed-password")).status).toBe(200);
       expect((await fetch(base + account + "/logout",{method:"POST",headers:{cookie:kp}})).status).toBe(200);
       expect((await fetch(base + account + "/keeper",{headers:{cookie:kp}})).status).toBe(401);
     });
@@ -1490,20 +1523,32 @@ describe("统一账号", () => {
 
   it("逐段检查战报授权，正文与图片共用同一账号 ID", async () => {
     const fixture = createFixture();
+    await seedPlayers(fixture.config);
+    writeFileSync(join(fixture.contentRootDir, "wiki/index.json"), JSON.stringify({entries:[{
+      relatedEntryIds:["visible","restricted"], relatedEntryAccess:[{entryId:"restricted",playerIds:["pl.cici"]}]
+    }]}));
     const path = "/blog/images/report-day/detail.jpg";
     const doc = { content: [{ type: "secret-panel", playerIds: ["pl.cici"], blocks: [
       { type: "image", src: path }, { type: "secret-inline", playerIds: [], text: "仅管理员" },
     ] }] };
+    writeFileSync(join(fixture.contentRootDir, "wiki/entities/entries/char.sample.json"), JSON.stringify(doc));
     writeFileSync(join(fixture.contentRootDir, "wiki/entities/entries/report.day.json"), JSON.stringify(doc));
     mkdirSync(join(fixture.contentRootDir,"blog/images/report-day"),{recursive:true});
     writeFileSync(join(fixture.contentRootDir,path),"image");
     await withServer(fixture.config, new FakeProvider(), async base => {
       const entry = base + "/wiki/entities/entries/report.day.json";
+      const index = await fetch(base + "/wiki/index.json");
+      expect((await index.json()).entries[0].relatedEntryIds).toEqual(["visible"]);
+      const otherDoc = await fetch(base + "/wiki/entities/entries/char.sample.json");
+      expect(otherDoc.status).toBe(200);
+      expect(await otherDoc.text()).not.toContain("detail.jpg");
       expect(await (await fetch(entry)).text()).not.toContain("detail.jpg");
       expect((await fetch(base + path)).status).toBe(401);
       for (const [id, granted] of [["pl.cici", true], ["pl.leina", false]] as const) {
-        const login = await fetch(base + "/api/account/login", {method:"POST", headers:{"content-type":"application/json"}, body:JSON.stringify({id,password:"123456"})});
+        const login = await fetch(base + "/api/account/login", {method:"POST", headers:{"content-type":"application/json"}, body:JSON.stringify({id,password:"fixture-password"})});
         const headers = {cookie:login.headers.get("set-cookie")!.split(";")[0]};
+        const links = (await (await fetch(base + "/wiki/index.json", {headers})).json()).entries[0].relatedEntryIds;
+        expect(links.includes("restricted")).toBe(granted);
         const body = await (await fetch(entry,{headers})).text();
         expect(body.includes("detail.jpg")).toBe(granted);
         expect(body).not.toContain("仅管理员");

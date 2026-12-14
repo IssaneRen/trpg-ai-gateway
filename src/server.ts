@@ -1,5 +1,5 @@
 import { existsSync, readlinkSync } from "node:fs";
-import { readReport, readReportImage } from "./content/report-access.js";
+import { readReport, readReportImage, readWikiIndex } from "./content/report-access.js";
 import { ModuleDiary } from "./modules/diary.js";
 import { ReadingCommunity } from "./reading/community.js";
 import { Accounts, reject } from "./auth/accounts.js";
@@ -15,7 +15,7 @@ import { ContentStore } from "./content/content-store.js";
 import type { BlogPostDocument } from "./content/content-types.js";
 import {
   appendAnalyticsEvent,
-  readAnalyticsSummary,
+  readAnalyticsSummary, readVisits,
   validateAnalyticsEventBody
 } from "./analytics/analytics-store.js";
 import { loadRuntimeConfig, type RuntimeConfig } from "./config.js";
@@ -448,6 +448,12 @@ export function createApp(config: RuntimeConfig = loadRuntimeConfig(), options: 
         if (!admin) reject(401,"请先登录");
         if (admin.role !== "admin") reject(403,"需要管理员");
         const log = getAudit();
+        if (url.searchParams.get("view") === "visits") {
+          const days = Number(url.searchParams.get("days"));
+          response.setHeader("Cache-Control", "private, no-store");
+          writeJson(response, 200, await readVisits(config.analyticsRootDir, now(), [1, 7, 30].includes(days) ? days : 7), corsHeaders);
+          return;
+        }
         const result = url.searchParams.get("view")==="daily" ? log.daily(url.searchParams,now()) : log.page(url.searchParams);
         writeJson(response,200,result,corsHeaders);
         return;
@@ -689,15 +695,26 @@ export function createApp(config: RuntimeConfig = loadRuntimeConfig(), options: 
               age,
           );
         let result: unknown = { ok: true };
-        if (action === "/login" && method === "POST") {
-          const input = await json();
+        if ((action === "/login" || action === "/register") && method === "POST") {
+          const registering = action === "/register";
           const nowMs = Date.now();
-          const ip = auditIp(request) || "local";
+          const ip = action + ":" + (auditIp(request) || "local");
           for (const [addr, limit] of attempts)
             if (limit.until <= nowMs) attempts.delete(addr);
-          const limit = attempts.get(ip) || { n: 0, until: nowMs + 60000 };
-          if (++limit.n > 30) reject(429, "请稍后重试");
+          const limit = attempts.get(ip) || { n: 0, until: nowMs + (registering ? 900000 : 60000) };
+          if (++limit.n > (registering ? 10 : 30)) reject(429, "请稍后重试");
           attempts.set(ip, limit);
+          const input = await json();
+          if (registering) {
+            if (user) reject(409, "请先退出当前账号");
+            const id = typeof input.id === "string" ? input.id.trim().toLowerCase() : "";
+            if (!/^[a-z][a-z0-9_-]{2,31}$/.test(id)) reject(400, "账号须以英文字母开头，共 3 至 32 位，可含数字、下划线和短横线");
+            if (["admin","keeper","root","system","issane","lucius","anonymous","guest"].includes(id)
+                || config.supportedPlayerIds.some(p => p.toLowerCase() === id)
+                || config.tokenHashRecords.some(p => p.playerId.toLowerCase() === id)) reject(409, "账号 ID 已保留");
+            if (typeof input.password !== "string" || input.password.trim().length < 8) reject(400, "密码至少 8 位");
+            await db.create(id, input.nickname, input.password, "registered");
+          }
           const key = await db.login(input.id, input.password);
           if (record !== undefined) getAudit().identify(record,String(db.current(key)!.playerId));
           cookie(key, 604800);
@@ -758,7 +775,7 @@ export function createApp(config: RuntimeConfig = loadRuntimeConfig(), options: 
 
       if (
         request.method === "GET" &&
-        (url.pathname.startsWith("/wiki/entities/entries/report.") ||
+        (url.pathname === "/wiki/index.json" || url.pathname.startsWith("/wiki/entities/entries/") ||
           url.pathname.startsWith("/blog/images/report-"))
       ) {
         const activeSource = "/etc/nginx/snippets/trpg-content-active.conf";
@@ -770,7 +787,10 @@ export function createApp(config: RuntimeConfig = loadRuntimeConfig(), options: 
           ? "/var/www/trpg-helper/current"
           : config.contentRootDir;
         const session = authenticate(request, config);
-        if (url.pathname.startsWith("/wiki/")) {
+        response.setHeader("Cache-Control", "private, no-store");
+        if (url.pathname === "/wiki/index.json") {
+          writeJson(response, 200, await readWikiIndex(root, session), corsHeaders);
+        } else if (url.pathname.startsWith("/wiki/")) {
           writeJson(
             response,
             200,
@@ -1153,7 +1173,7 @@ export function createApp(config: RuntimeConfig = loadRuntimeConfig(), options: 
       if (request.method === "POST" && url.pathname === "/api/analytics/events") {
         const receivedAt = received;
         const session = authenticate(request, config);
-        const event = validateAnalyticsEventBody(await readJsonBody(request), receivedAt);
+        const event = validateAnalyticsEventBody(JSON.parse(Buffer.from(await readBoundedBody(request, 8192)).toString()), receivedAt);
         const log = getAudit();
         const stored = await appendAnalyticsEvent(config.analyticsRootDir, event, {
           session,

@@ -25,3 +25,11 @@ pnpm-debug.log*
 
 # Private signed-in video library, provisioned separately
 /video-presets/
+
+/data/auth/
+/data/reading/
+/data/module-clues/*
+!/data/module-clues/test-module/
+/data/npcs/*
+!/data/npcs/char.example/
+/data/story/

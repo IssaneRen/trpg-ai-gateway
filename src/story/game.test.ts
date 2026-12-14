@@ -363,13 +363,13 @@ test("每本的维度 JSON 同步进入判分、续局、重写及历史快照",
 
 test("续写和重写区分自选与自写行动，未选选项不进入人物经历",async()=>{
   const s=setup();
-  await s.play({action:"继续点菜，等小满自己问"});
+  await s.play({action:"等一等"});
   expect(JSON.parse(s.chat.mock.lastCall![0].messages[1].content).行动来源).toBe("选择菜单中的这一个行动");
   const action="我给阿岑使个眼色，去楼下取车。";
   await s.play({action});
   const context=JSON.parse(s.chat.mock.lastCall![0].messages[1].content);
-  expect(context).toMatchObject({本回合行动:action,行动来源:"玩家亲自写的行动与意图",历史:[{玩家实际行动:"继续点菜，等小满自己问",当时的正文:"交接完成。"}]});
-  expect(JSON.stringify(context.历史)).not.toContain("问阿岑今天为什么来");
+  expect(context).toMatchObject({本回合行动:action,行动来源:"玩家亲自写的行动与意图",历史:[{玩家实际行动:"等一等",当时的正文:"交接完成。"}]});
+  expect(JSON.stringify(context.历史)).not.toContain("向前走");
   await s.play({regenerate:2,runId:s.story().runId});
   expect(JSON.parse(s.chat.mock.lastCall![0].messages[1].content)).toEqual(context);
 });
@@ -403,9 +403,9 @@ test("旧局中的成对表态触发对白提醒，重写只读取所选回合�
   expect(s.story().turns[0].text).toBe("她说：「车钱我认，欠你人情我不认。」");
   await s.play({action:"她刚才的原话是什么？"});
   expect(JSON.parse(s.chat.mock.lastCall![0].messages[1].content).历史[0].当时的正文).toBe(s.story().turns[0].text);
-  expect(JSON.parse(messages[1].content).开场).not.toContain("住在阿岑家");
-  expect(JSON.parse(messages[1].content).私下背景.开场知情人).toBe("玩家和阿岑");
-  expect(s.story().opening).toContain("住在阿岑家");
+  expect(JSON.parse(messages[1].content).开场).not.toContain("只有测试员知道");
+  expect(JSON.parse(messages[1].content).私下背景.开场知情人).toBe("测试员");
+  expect(s.story().opening).toContain("只有测试员知道");
   expect(s.story()).not.toHaveProperty("privateOpening");
   expect(storyRecords(s.db,"a",false,new URLSearchParams("run=test-run"))).toMatchObject({opening:s.story().opening});
   expect(s.story()).not.toHaveProperty("cast");

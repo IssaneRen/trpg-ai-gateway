@@ -145,6 +145,12 @@ jobs:
 
             tar -xzf "$ARCHIVE" -C "$RELEASE_DIR"
             test -f "${RELEASE_DIR}/dist/server.js"
+            # Runtime content must survive code-only deploys.
+            for folder in auth module-clues reading story; do
+              test -d "${APP_DIR}/current/data/$folder"
+              mkdir -p "${RELEASE_DIR}/data/$folder"
+              cp -a "${APP_DIR}/current/data/$folder/." "${RELEASE_DIR}/data/$folder/"
+            done
             "$NODE_BIN" "${RELEASE_DIR}/scripts/backup-knowledge.mjs" "$KNOWLEDGE_DIR" "${APP_DIR}/shared/knowledge-backups"
             "$NODE_BIN" --input-type=module -e 'import { pathToFileURL } from "node:url"; const { KnowledgeStore } = await import(pathToFileURL(process.argv[1])); const store = new KnowledgeStore(process.argv[2]); store.close();' \
               "${RELEASE_DIR}/dist/knowledge/knowledge-store.js" "$KNOWLEDGE_DIR"

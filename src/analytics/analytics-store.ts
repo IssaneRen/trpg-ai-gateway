@@ -241,3 +241,44 @@ export async function readAnalyticsSummary(rootDir: string): Promise<AnalyticsSu
       }))
   };
 }
+
+// Use receipt time and Beijing calendar days. Count browsers independently of login changes.
+export async function readVisits(root: string, now: Date, days: number) {
+  const day = 86400000, zone = 8 * 3600000;
+  const start = Math.floor((now.getTime() + zone) / day) * day - zone - (days - 1) * day;
+  const daily = Array.from({length:days}, (_, i) => ({
+    date: new Date(start + day*i + zone).toISOString().slice(0,10),
+    visitors: new Set<string>(), views: 0, actions: 0
+  }));
+  const visitors = new Set<string>(), accounts = new Set<string>();
+  const events: StoredAnalyticsEvent[] = [];
+  const source = await readAnalyticsEvents(root);
+  for (const e of source) {
+    if (e.isKeeper || (!isPageView(e) && !isClick(e))) continue;
+    const t = Date.parse(e.receivedAt);
+    const bucket = daily[Math.floor((t-start)/day)];
+    if (!bucket || t > now.getTime()) continue;
+    const path = (e.pagePath || "/").split(/[?#]/)[0];
+    if (!/^\/(?:$|account\/?$|apps(?:\/|$)|create\/?$|portfolio(?:\/|$)|trpg(?:\/|$))/.test(path) || path.startsWith("/trpg/tools/dashboard")) continue;
+    const pagePath = path.replace(/^(\/trpg\/blog|\/trpg\/tools\/world-wiki(?:\/modules)?|\/portfolio)\/.+$/, "$1");
+    const id = e.anonymousId || visitorKey(e);
+    visitors.add(id);
+    bucket.visitors.add(id);
+    if (e.playerId) accounts.add(e.playerId);
+    if (isPageView(e)) bucket.views++; else bucket.actions++;
+    events.push({...e, pagePath});
+  }
+  const views = events.filter(isPageView), actions = events.filter(isClick);
+  const rank = (list: StoredAnalyticsEvent[], by:(e:StoredAnalyticsEvent)=>string|undefined) =>
+    topByPvUv(list.map(e=>({...e, playerId: e.anonymousId || e.playerId})), by).slice(0,10);
+  return {
+    visitors:visitors.size, accounts:accounts.size, views:views.length, actions:actions.length,
+    daily:daily.map(d=>({...d, visitors:d.visitors.size})),
+    pages:rank(views,e=>e.pagePath), clicks:rank(actions,e=>e.eventName),
+    recent:events.slice(-60).reverse().map(e=>({
+      time:e.receivedAt, user:e.playerId ? [e.playerDisplayName,e.playerId].filter(Boolean).join(" · ") : "访客",
+      page:e.pagePath, event:e.eventName
+    })),
+    partial:source.length > 0 && Date.parse(source[0].receivedAt) > start
+  };
+}
