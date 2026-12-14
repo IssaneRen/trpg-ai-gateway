@@ -5,7 +5,7 @@ import { join } from "node:path";
 export type WorkKind = "ai-comic" | "trpg-log" | "ai-image" | "ai-novel" | "novel" | "html";
 export interface Plan { id: string; title: string; detail: string; dueDate: string; status: "todo" | "doing" | "done"; }
 export interface Learning { id: string; title: string; vendor: string; model: string; work: string; workflow: string; notes: string; status: "planned" | "learning" | "learned"; }
-export interface Work { id: string; title: string; kind: WorkKind; summary: string; body: string; coverUrl: string; status: "draft" | "published"; updatedAt: string; }
+export interface Work { id: string; title: string; kind: WorkKind; summary: string; body: string; coverUrl: string; status: "draft" | "unlisted" | "published"; updatedAt: string; }
 export interface WorkbenchData { version: 1; plans: Plan[]; learning: Learning[]; works: Work[]; }
 
 const kinds = new Set<WorkKind>(["ai-comic", "trpg-log", "ai-image", "ai-novel", "novel", "html"]);
@@ -45,7 +45,7 @@ export function validateWorkbenchData(value: unknown): WorkbenchData {
   const works = rows(data.works, "works").map((row) => ({
     id: id(row.id), title: text(row.title, "title", 200), kind: choice(row.kind, [...kinds], "work kind"),
     summary: text(row.summary, "summary", 2000), body: text(row.body, "body", 500_000),
-    coverUrl: text(row.coverUrl, "coverUrl", 2000), status: choice(row.status, ["draft", "published"], "work status"),
+    coverUrl: text(row.coverUrl, "coverUrl", 2000), status: choice(row.status, ["draft", "unlisted", "published"], "work status"),
     updatedAt: text(row.updatedAt, "updatedAt", 50)
   }));
   for (const list of [plans, learning, works]) {

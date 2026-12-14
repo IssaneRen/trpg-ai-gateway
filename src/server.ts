@@ -892,7 +892,8 @@ export function createApp(config: RuntimeConfig = loadRuntimeConfig(), options: 
           }
         }
         const data = await workbenchQueue.run("workbench", () => workbenchStore.read());
-        const work = data.works.find((item) => item.id === publicWorkMatch[1] && item.status === "published");
+        const work = data.works.find((item) => item.id === publicWorkMatch[1] && (item.status === "published" || item.status === "unlisted"));
+        if (work?.status === "unlisted") response.setHeader("X-Robots-Tag", "noindex, nofollow");
         writeJson(response, work ? 200 : 404, work ?? { error: "not_found" }, corsHeaders);
         return;
       }

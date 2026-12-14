@@ -434,6 +434,7 @@ describe("workbench APIs", () => {
         learning: [],
         works: [
           { id: "draft", title: "秘密草稿", kind: "novel", summary: "私密", body: "draft secret", coverUrl: "", status: "draft", updatedAt: "2026-09-29" },
+          { id: "shared", title: "链接分享", kind: "html", summary: "", body: "shared body", coverUrl: "", status: "unlisted", updatedAt: "2026-09-29" },
           { id: "public", title: "公开作品", kind: "html", summary: "已发布", body: "<h1>Hello</h1>", coverUrl: "", status: "published", updatedAt: "2026-09-29" }
         ]
       };
@@ -446,9 +447,15 @@ describe("workbench APIs", () => {
       const listed = await fetch(`${baseUrl}/api/portfolio`);
       expect(await listed.json()).toEqual([{ id: "public", title: "公开作品", kind: "html", summary: "已发布", coverUrl: "", status: "published", updatedAt: "2026-09-29" }]);
       expect((await fetch(`${baseUrl}/api/portfolio/draft`)).status).toBe(404);
+      const shared = await fetch(`${baseUrl}/api/portfolio/shared`);
+      expect(shared.headers.get("x-robots-tag")).toContain("noindex");
+      expect(await shared.json()).toEqual(data.works[1]);
       expect((await fetch(`${baseUrl}/api/portfolio/public`)).status).toBe(200);
       const reloaded = await fetch(privateUrl, { headers: kpHeaders });
       expect(await reloaded.json()).toEqual(data);
+      data.works[1].status = "draft";
+      expect((await fetch(privateUrl, { method: "PUT", headers: kpHeaders, body: JSON.stringify(data) })).status).toBe(200);
+      expect((await fetch(`${baseUrl}/api/portfolio/shared`)).status).toBe(404);
     });
   });
 });
