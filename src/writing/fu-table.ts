@@ -1,3 +1,5 @@
+import { randomUUID } from "node:crypto";
+import { imageSize } from "image-size";
 import type { DatabaseSync } from "node:sqlite";
 import {
   mergeUpdates,
@@ -9,11 +11,30 @@ import {
 } from "yjs";
 import { reject } from "../auth/accounts.js";
 
+const maxImageBytes = 1024 * 1024;
+const maxLibraryBytes = 80 * maxImageBytes;
+
+function imageType(bytes: Uint8Array) {
+  if (!bytes.length || bytes.length > maxImageBytes) reject(413, "单张图片不能超过 1 MB，且不能为空");
+  const types = new Map([["png", "image/png"], ["jpg", "image/jpeg"], ["webp", "image/webp"], ["gif", "image/gif"]]);
+  try {
+    const { type, width, height } = imageSize(bytes);
+    const mime = types.get(type || "");
+    if (mime && width && height && width * height <= 64_000_000) return mime;
+  } catch { /* Invalid or incomplete header. */ }
+  reject(400, "请上传有效的 PNG、JPEG、WebP 或 GIF 图片（最多 6400 万像素）");
+}
+
 export class FuTables {
+  readonly maxImageBytes = maxImageBytes;
   constructor(private db: DatabaseSync) {
     db.exec(`CREATE TABLE IF NOT EXISTS fu_tables(owner TEXT PRIMARY KEY, rev INTEGER NOT NULL DEFAULT 0, snapshot BLOB, title TEXT NOT NULL DEFAULT '');
       CREATE TABLE IF NOT EXISTS fu_archives(owner TEXT NOT NULL, episode INTEGER NOT NULL, name TEXT NOT NULL,
         createdAt TEXT NOT NULL, version INTEGER NOT NULL, snapshot BLOB NOT NULL, PRIMARY KEY(owner, episode));
+      CREATE TABLE IF NOT EXISTS fu_assets(
+        id TEXT PRIMARY KEY, owner TEXT NOT NULL, uploader TEXT NOT NULL, name TEXT NOT NULL,
+        mime TEXT NOT NULL, size INTEGER NOT NULL, data BLOB NOT NULL);
+      CREATE INDEX IF NOT EXISTS fu_assets_usage ON fu_assets(owner,uploader);
       CREATE TABLE IF NOT EXISTS fu_members(owner TEXT NOT NULL, member TEXT NOT NULL, PRIMARY KEY(owner, member));`);
     if (!db.prepare("SELECT name FROM pragma_table_info('fu_tables') WHERE name='title'").get())
       db.exec("ALTER TABLE fu_tables ADD COLUMN title TEXT NOT NULL DEFAULT ''");
@@ -99,6 +120,45 @@ export class FuTables {
       }
     }
     return Buffer.from(bytes || []).toString("base64");
+  }
+
+  assets(owner: string, user: string) {
+    this.check(owner, user);
+    const items = this.db.prepare("SELECT id,uploader,name,size FROM fu_assets WHERE owner=? ORDER BY rowid DESC").all(owner);
+    const used = items.reduce((sum, item) => sum + (item.uploader === user ? Number(item.size) : 0), 0);
+    return { items, used, limit: maxLibraryBytes };
+  }
+
+  asset(owner: string, user: string, id: string) {
+    this.check(owner, user);
+    const row = this.db.prepare("SELECT mime,data FROM fu_assets WHERE owner=? AND id=?").get(owner, id);
+    if (!row) reject(404, "素材不存在");
+    return { mime: String(row.mime), data: row.data as Uint8Array };
+  }
+
+  uploadAsset(owner: string, user: string, name: string, bytes: Uint8Array) {
+    const mime = imageType(bytes);
+    const id = randomUUID();
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      this.check(owner, user);
+      const usage = this.db.prepare("SELECT COALESCE(SUM(size),0) AS used FROM fu_assets WHERE owner=? AND uploader=?").get(owner, user)!;
+      if (Number(usage.used) + bytes.length > maxLibraryBytes) reject(413, "你在本桌的素材不能超过 80 MB");
+      this.db.prepare("INSERT INTO fu_assets(id,owner,uploader,name,mime,size,data) VALUES(?,?,?,?,?,?,?)")
+        .run(id, owner, user, name.trim().slice(0, 160) || "未命名图片", mime, bytes.length, bytes);
+      this.db.exec("COMMIT");
+    } catch (error) {
+      this.db.exec("ROLLBACK");
+      throw error;
+    }
+    return { id };
+  }
+
+  removeAsset(owner: string, user: string, id: string) {
+    this.check(owner, user);
+    const result = this.db.prepare("DELETE FROM fu_assets WHERE owner=? AND id=? AND (uploader=? OR owner=?)")
+      .run(owner, id, user, user);
+    if (!result.changes) reject(403, "素材不存在或没有删除权限");
   }
 
   archives(owner: string) {
