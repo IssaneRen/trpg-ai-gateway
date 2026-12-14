@@ -22,3 +22,6 @@ pnpm-debug.log*
 .vscode/
 
 .local/
+
+# Private signed-in video library, provisioned separately
+/video-presets/

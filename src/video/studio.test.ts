@@ -1,0 +1,65 @@
+import {expect,it} from "vitest";
+import {mkdtempSync,mkdirSync,writeFileSync,rmSync} from "node:fs";
+import {tmpdir} from "node:os";
+import {join} from "node:path";
+import {createHash} from "node:crypto";
+import {Accounts} from "../auth/accounts.js";
+import {createApp} from "../server.js";
+import type {RuntimeConfig} from "../config.js";
+
+it("requires site sessions, protects presets and binds immutable cuts to their settings and revision", async()=>{
+  const root=mkdtempSync(join(tmpdir(),"video-api-"));
+  const dir=join(root,"video-presets");
+  mkdirSync(dir);
+  const script={id:"s",name:"故事",opening:100,geo:"custom",segments:[
+    {title:"第一段",text:"",source:"",value:12,x:0,y:0,beats:4,shapes:[],effect:"none"}
+  ]};
+  const settings={id:"kline",name:"行情",format:"kline",music:"silent",header:"",footer:"",bpm:120,tiers:[]};
+  const config={...settings,scripts:[script]};
+  writeFileSync(join(dir,"defaults.json"),JSON.stringify([config]));
+  writeFileSync(join(dir,"audrey.mp3"),"test");
+  const cfg={workbenchRootDir:root,tokenHashRecords:[],supportedPlayerIds:[],allowedOrigin:"https://issane.cn",
+    contentRootDir:root,contentUploadRootDir:root,contentTrashRootDir:root,tokenHashPepper:"test",
+    ai:{apiKey:"test",baseUrl:"https://unused.example",model:"test"}} as unknown as RuntimeConfig;
+  const accounts=await Accounts.open(cfg);
+  await accounts.create("admin","甲","test-password","admin");
+  await accounts.create("viewer","乙","test-password","registered");
+  const admin=await accounts.login("admin","test-password"),viewer=await accounts.login("viewer","test-password");
+  const server=createApp(cfg);
+  await new Promise<void>(resolve=>server.listen(0,"127.0.0.1",resolve));
+  const base="http://127.0.0.1:"+(server.address() as {port:number}).port+"/api/video-studio";
+  const call=(key:string,body?:unknown,path="",actor="admin",origin="https://issane.cn")=>fetch(base+path,{
+    headers:{cookie:"__Host-issane="+key,"content-type":"application/json","x-video-account":actor,origin},
+    method:body?"POST":"GET",body:JSON.stringify(body)});
+  try{
+    expect((await call("")).status).toBe(401);
+    expect((await call("",undefined,"/audio/audrey.mp3")).status).toBe(401);
+    expect((await call(viewer,undefined,"/audio/audrey.mp3")).status).toBe(200);
+    expect((await call(viewer,undefined,"/audio/defaults.json")).status).toBe(404);
+    expect((await (await call(viewer)).json()).actor.admin).toBe(false);
+    const payload={config,revision:0};
+    expect((await call(viewer,payload,"","viewer")).status).toBe(403);
+    expect((await call(admin,payload,"","viewer")).status).toBe(403);
+    expect((await call(admin,payload,"","admin","https://other.example")).status).toBe(403);
+    expect((await call(admin,{...payload,config:{...config,bpm:0}})).status).toBe(400);
+    const lock={scriptId:"s",digest:"",videoHash:"a".repeat(64)};
+    expect((await call(admin,{...payload,lock})).status).toBe(409);
+    lock.digest=createHash("sha256").update(JSON.stringify({settings,script})).digest("hex");
+    const result=await call(admin,{...payload,lock});
+    expect(result.status).toBe(200);
+    const saved=(await result.json()).docs[0].config;
+    expect(saved.scripts[0].lock.settings.bpm).toBe(120);
+    expect((await call(admin,payload)).status).toBe(409);
+    expect((await call(admin,{...payload,revision:1})).status).toBe(409);
+    const copy={...script,id:"copy"};
+    expect((await call(admin,{config:{...saved,scripts:[copy]},revision:1})).status).toBe(409);
+    expect((await call(admin,{config:{...saved,bpm:150,scripts:[...saved.scripts,copy]},revision:1})).status).toBe(200);
+    expect((await (await call(viewer)).json()).docs[0].config.scripts[0].lock.settings.bpm).toBe(120);
+    accounts.logout(admin);
+    expect((await call(admin,payload)).status).toBe(401);
+  }finally{
+    await new Promise<void>(resolve=>server.close(()=>resolve()));
+    accounts.db.close();
+    rmSync(root,{recursive:true,force:true});
+  }
+});

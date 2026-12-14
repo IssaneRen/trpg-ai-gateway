@@ -355,6 +355,7 @@ export function createApp(config: RuntimeConfig = loadRuntimeConfig(), options: 
   let opening: Promise<Accounts> | undefined;
   let accounts: Accounts | undefined;
   let fuTables: import("./writing/fu-table.js").FuTables | undefined;
+  let videos: import("./video/studio.js").VideoStudio | undefined;
   let quiz: import("./clocktower/quiz.js").ClocktowerQuiz | undefined;
   let diary: ModuleDiary | undefined;
   let reading: ReadingCommunity | undefined;
@@ -467,6 +468,34 @@ export function createApp(config: RuntimeConfig = loadRuntimeConfig(), options: 
           reject(403, "来源未授权");
         if (request.headers["sec-fetch-site"] === "cross-site")
           reject(403, "来源未授权");
+      }
+      if ((url.pathname === "/api/video-studio" || url.pathname.startsWith("/api/video-studio/")) && request.method !== "OPTIONS") {
+        const db = await accountStore();
+        const identity = () => {
+          const user = db.current(sessionKey(request) || "");
+          if (!user) reject(401, "请先登录");
+          return {id:String(user.playerId), name:String(user.displayName), admin:user.role === "admin"};
+        };
+        const actor = identity();
+        const {VideoStudio,audioFile} = await import("./video/studio.js");
+        if (url.pathname !== "/api/video-studio") {
+          const match = /^\/api\/video-studio\/audio\/([^/]+)$/.exec(url.pathname);
+          if (!match || request.method !== "GET") reject(404,"资源不存在");
+          writeBinary(response,200,await audioFile(config.workbenchRootDir,match[1]),{...corsHeaders,"content-type":"audio/mpeg"});
+          return;
+        }
+        videos ??= new VideoStudio(db.db,config.workbenchRootDir);
+        if (request.method === "GET") {
+          writeJson(response,200,{actor,docs:videos.read()},corsHeaders);
+        } else if (request.method === "POST") {
+          if (!actor.admin) reject(403,"仅 KP 可发布");
+          if (request.headers["content-type"]?.split(";")[0] !== "application/json") reject(415,"需要 JSON");
+          const data = JSON.parse(Buffer.from(await readBoundedBody(request,28*1024*1024)).toString("utf8"));
+          const current = identity();
+          if (actor.id !== current.id || current.id !== request.headers["x-video-account"]) reject(403,"账号已变更");
+          writeJson(response,200,{actor:current,docs:videos.save(current,data)},corsHeaders);
+        } else reject(405,"请求方式不支持");
+        return;
       }
       if (url.pathname === "/api/clocktower" && request.method !== "OPTIONS") {
         const db = await accountStore();
