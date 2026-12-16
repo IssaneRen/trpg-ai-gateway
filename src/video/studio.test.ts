@@ -51,10 +51,17 @@ it("requires site sessions, protects presets and binds immutable cuts to their s
     expect(saved.scripts[0].lock.settings.bpm).toBe(120);
     expect((await call(admin,payload)).status).toBe(409);
     expect((await call(admin,{...payload,revision:1})).status).toBe(409);
-    const copy={...script,id:"copy"};
+    for (const bad of [{aspect:"5:7"},{aspect:1},{category:""},{category:"x".repeat(25)}]) {
+      const extra={...script,id:"bad",...bad};
+      expect((await call(admin,{config:{...saved,scripts:[...saved.scripts,extra]},revision:1})).status).toBe(400);
+    }
+    const copy={...script,id:"copy",aspect:"classic",category:"小说"};
     expect((await call(admin,{config:{...saved,scripts:[copy]},revision:1})).status).toBe(409);
     expect((await call(admin,{config:{...saved,bpm:150,scripts:[...saved.scripts,copy]},revision:1})).status).toBe(200);
     expect((await (await call(viewer)).json()).docs[0].config.scripts[0].lock.settings.bpm).toBe(120);
+    const loaded=(await (await call(viewer)).json()).docs[0].config;
+    expect(loaded.scripts[1]).toMatchObject({aspect:"classic",category:"小说"});
+    expect(loaded.scripts[0].aspect).toBeUndefined();
     const klein = {...script,id:"klein"};
     const tuned = {...script,id:"tuned",scoreId:"klein",score:{music:"san",bpm:112}};
     const saveScore = (revision:number, current:typeof config, row:typeof script, music:string,bpm:number) => {

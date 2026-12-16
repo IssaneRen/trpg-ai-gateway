@@ -80,6 +80,11 @@ export function validate(config: Obj) {
     if (ids.has(key)) invalid();
     ids.add(key);
     str(s.name,160,true);
+    if (s.aspect !== undefined && (map || !["classic","3:4","9:16","1:1","16:9","4:3"].includes(str(s.aspect,10)))) invalid();
+    if (s.category !== undefined) {
+      if (map) invalid();
+      str(s.category,24,true);
+    }
     num(s.opening,0,1e15);
     if (!["1921","1925","custom"].includes(str(s.geo,10))) invalid();
     if (s.background && !/^data:image\/(png|jpeg|webp);base64,[A-Za-z0-9+/]+=*$/.test(str(s.background,8*1024*1024))) invalid();
