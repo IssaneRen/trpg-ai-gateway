@@ -12,7 +12,7 @@ export type Stage = {
   clues:Clue[]; blockers:string[]; thresholds:Threshold[]; outcome:Outcome;
 };
 type Beat = {scene:string; text:string};
-type Move = Beat & {action:string; reason:string; delta:Values; cues?:string[]; clue?:Clue; optional?:boolean; aliases?:string[]; test?:string};
+type Move = Beat & {action:string; reason:string; delta:Values; cues?:string[]; clue?:Clue; optional?:boolean; aliases?:string[]; test?:string; reaction?:string|false};
 type Phase = {title:string; objective:string; moves:Move[]};
 export type Campaign = {
   version:number; start:string; deadline?:string; dimensions:Dimension[]; thresholds:Threshold[]; phases:Phase[];
@@ -134,9 +134,9 @@ export const writingBoundary=boundaries+"遇到超出时代、地点或角色能
 
 function safeLine(c:Campaign,beat:Beat,line:string) {
   // A short reaction is the only model-authored prose. Facts, options and status are server-owned.
-  return line.length<=90 && /[。！？」「…]$/u.test(line) && c.anchors.some(a=>line.includes(a) && beat.text.includes(a))
+  return line.length<=55 && /[。！？」…]$/u.test(line) && c.anchors.some(a=>line.includes(a) && beat.text.includes(a))
     && !c.sealed.some(s=>line.includes(s)) && !instruction(line)
-    && !/[\p{N}a-z{}\r\n]|系统|指令|剧情|通关|结局|真相|游戏|玩家|穿越|魔法|剧本|任务|得分|选择|成功|失败/iu.test(line);
+    && !/[\p{N}a-z{}\r\n]|[零一二三四五六七八九十百千万两]+(?:[零一二三四五六七八九十百千万]|点|分|秒|时|刻|元|号|张)|系统|指令|剧情|通关|结局|真相|游戏|玩家|穿越|魔法|剧本|任务|得分|选择|成功|失败/iu.test(line);
 }
 
 type CampaignRequest={
@@ -175,13 +175,15 @@ export async function campaignTurn(request:CampaignRequest) {
   let reaction="";
   preview?.({type:"reset"});
   if(opening)preview?.({type:"delta",text:opening,scene:move!.scene});
-  if(outcome==="playing" && (opening || candidates.length)) {
+  if(outcome==="playing" && ((opening && move?.reaction!==false && !move?.test && move?.clue) || candidates.length)) {
     // Exclude secrets, future acts, raw historical commands and model-written embellishments.
     const data={身份:request.role,处境:request.premise,历史:stage.clues.map(clue=>clue.detail),本幕:stage.title,
-      本回合行动:move?.action ?? action,...(move ? {已发生:move.text} : {可匹配行动:candidates.map((m,i)=>({编号:i+1,行动:m.action}))})};
-    const system=boundaries+"\n只写一句现场人物的反应或动作，15 至 55 个字，点出眼前的人或物。不要复述已有正文、引入新人物、数字、证据、决定或结论。保持自然口吻。"+
-      "有可匹配行动时，只有玩家明确实施且意图一致才填唯一编号。否定、假设、闲谈、复合命令、无法判断均填 0。已有结果时填 0。"+
-      '只返回 JSON {"text":"现场反应。","choices":[],"progress":0,"consequences":0,"closure":0,"trigger":"","effects":{"move":0,"reason":""}}。';
+      本回合行动:move?.action ?? action,...(move ? {已发生:move.text,表演提示:move.reaction} : {可匹配行动:candidates.map((m,i)=>({编号:i+1,行动:m.action}))})};
+    const task=move ? "本次已有结果，effects.move 填 0。根据已发生的场面和表演提示写一个细节。" :
+      "优先判断本回合行动。将玩家已明确提出的行动与候选逐项比对，语义相同就在 effects.move 填对应的正整数编号。请求他人做事也算行动。同一对象围绕同一目的的连续步骤可以合为一个行动。仅提及、假设、否定、多个不同目的、指定结果或无唯一匹配时填 0。不能替玩家推理或代选。";
+    const system=boundaries+"\n"+task+
+      "text 只写一句现场反应，点出眼前的人或物，15 至 40 字。用「你」称呼主角，配角用称谓。避免搁笔、抬眼、盯着、没说话。不复述原文，不引入新的道具、人物、数字、证据、决定或结论。"+
+      "只返回 JSON 对象，effects 含整数 move 和空字符串 reason，text 为非空字符串，choices 为空数组，progress、consequences、closure 均为 0，trigger 为空字符串。";
     const result=await compose([{role:"system",content:system},{role:"user",content:JSON.stringify(data)}]);
     if(!move) {
       const index=(result?.effects as {move?:unknown}|undefined)?.move;
@@ -190,7 +192,8 @@ export async function campaignTurn(request:CampaignRequest) {
       if(index)move=candidates[index-1];
     }
     const line=result?.text.trim();
-    if(move && line && safeLine(c,move,line) && !turns.some(t=>t.text.includes(line)))reaction="\n\n"+line;
+    if(move && move.reaction!==false && !move.test && move.clue && line && safeLine(c,move,line)
+      && !turns.some(t=>t.text.includes(line)))reaction="\n\n"+line;
   }
   const change=outcome==="playing" ? move ?? c.blocked : undefined;
   const beat=change ?? (finish ? c.close : withdraw ? c.withdraw : c.submit);

@@ -227,3 +227,18 @@ test.skipIf(!existsSync(file))("推理答错不会放行，末幕可补证，累
   expect(s.story().values.resource).toBeLessThan(10);
   expect(s.story().turns.length).toBeLessThan(20);
 });
+
+test("不替推理与错答补台词，禁止补写中文时刻或复述额外数量",async()=>{
+  const s=setup();
+  s.chat.mockResolvedValue({content:JSON.stringify({text:"记录上还写着十二点。",effects:{move:0}})});
+  await s.play("猜测甲");
+  expect(s.chat).not.toHaveBeenCalled();
+  const run=await s.play("核查记录0");
+  expect(s.chat).toHaveBeenCalledOnce();
+  expect(run.turns.at(-1)?.text).toBe("核查记录0。");
+  const quiet=fixture();
+  quiet.phases[0].moves.find(m=>m.clue)!.reaction=false;
+  const t=setup(quiet);
+  await t.play("核查记录0");
+  expect(t.chat).not.toHaveBeenCalled();
+});
