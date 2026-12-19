@@ -25,6 +25,21 @@ function imageType(bytes: Uint8Array) {
   reject(400, "请上传有效的 PNG、JPEG、WebP 或 GIF 图片（最多 6400 万像素）");
 }
 
+function atlasAssets(snapshot: Uint8Array) {
+  const doc = new Doc();
+  try {
+    applyUpdate(doc, snapshot);
+    const ids = new Set<string>();
+    for (const layer of doc.getMap<{asset: string}>("atlasLayers").values()) {
+      if (typeof layer?.asset !== "string") reject(400, "地图图层格式错误");
+      ids.add(layer.asset);
+    }
+    return ids;
+  } finally {
+    doc.destroy();
+  }
+}
+
 export class FuTables {
   readonly maxImageBytes = maxImageBytes;
   constructor(private db: DatabaseSync) {
@@ -156,9 +171,24 @@ export class FuTables {
 
   removeAsset(owner: string, user: string, id: string) {
     this.check(owner, user);
-    const result = this.db.prepare("DELETE FROM fu_assets WHERE owner=? AND id=? AND (uploader=? OR owner=?)")
-      .run(owner, id, user, user);
-    if (!result.changes) reject(403, "素材不存在或没有删除权限");
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      // Inspect the live Yjs map, since old updates can still contain removed IDs.
+      const candidates = this.db.prepare(`SELECT snapshot FROM fu_tables WHERE owner=? AND instr(snapshot,?)>0
+        UNION ALL SELECT snapshot FROM fu_archives WHERE owner=? AND instr(snapshot,?)>0`);
+      const bytes = Buffer.from(id);
+      for (const row of candidates.iterate(owner, bytes, owner, bytes)) {
+        if (atlasAssets(row.snapshot as Uint8Array).has(id))
+          reject(409, "这张图片仍用于世界地图草稿或历史阶段，无法删除");
+      }
+      const result = this.db.prepare("DELETE FROM fu_assets WHERE owner=? AND id=? AND (uploader=? OR owner=?)")
+        .run(owner, id, user, user);
+      if (!result.changes) reject(403, "素材不存在或没有删除权限");
+      this.db.exec("COMMIT");
+    } catch (error) {
+      this.db.exec("ROLLBACK");
+      throw error;
+    }
   }
 
   archives(owner: string) {
@@ -225,6 +255,12 @@ export class FuTables {
       }
       if (merged.length > 2 * 1024 * 1024)
         reject(413, "这张桌的便笺与地图已达到容量上限");
+      if (Buffer.from(merged).includes("atlasLayers")) {
+        const exists = this.db.prepare("SELECT 1 FROM fu_assets WHERE owner=? AND id=?");
+        for (const id of atlasAssets(merged)) {
+          if (!exists.get(owner, id)) reject(409, "世界地图引用的素材已失效，请移除该图层");
+        }
+      }
       this.db
         .prepare("UPDATE fu_tables SET rev=?,snapshot=? WHERE owner=?")
         .run(rev + 1, merged, owner);
