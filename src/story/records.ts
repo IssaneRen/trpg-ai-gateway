@@ -2,6 +2,7 @@ import type { DatabaseSync } from "node:sqlite";
 import { reject } from "../auth/accounts.js";
 import { labels } from "./ratings.js";
 import { stories } from "./stories.js";
+import { forRun } from "./edition.js";
 import type { Turn } from "./game.js";
 
 export function storyRecords(db:DatabaseSync, actor:string, admin:boolean, params:URLSearchParams) {
@@ -16,8 +17,8 @@ export function storyRecords(db:DatabaseSync, actor:string, admin:boolean, param
     const row=run!==null ? db.prepare("SELECT * FROM story_runs WHERE runId=?"+filter).get(run,...args)
       : db.prepare("SELECT * FROM story_runs WHERE (revision=? OR legacyRevision=?)"+filter).get(revision,revision,...args);
     if(!row) reject(404,"游玩记录不存在或已更新，请返回列表");
-    const story=stories.find(item=>item.id===row.story)!;
     const turns=JSON.parse(String(row.turns)) as Turn[];
+    const story=forRun(stories.find(item=>item.id===row.story)!,turns[0]);
     return {canDelete:admin,revision:row.revision,owner:row.owner,story:story.id,title:story.title,labels:labels(story.id),number:row.number,runId:row.runId,archived:!!turns.at(-1)?.ending,
       opening:story.opening+(story.privateOpening?.text ?? ""),turns};
   }

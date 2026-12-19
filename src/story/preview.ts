@@ -1,4 +1,4 @@
-export type StoryPreview = (event:{type:"reset"}|{type:"delta";text:string})=>void;
+export type StoryPreview = (event:{type:"reset"}|{type:"delta";text:string;scene?:string})=>void;
 
 // Emit only the root JSON object's narrative string; skip choices, scores and inside-string matches.
 function narrative(raw:string) {

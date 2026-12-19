@@ -9,12 +9,15 @@ import { applyRating, ratingFor, valuesFor, dimensionLabels, labels, type Values
 import {previewText,type StoryPreview} from "./preview.js";
 import { initializeRuns,insertRun } from "./runs.js";
 import { stories, type StoryGoal } from "./stories.js";
+import { forRun } from "./edition.js";
+import { campaignTurn, instruction, menu, stageFor, validateCampaign, writingBoundary, type Stage } from "./campaign.js";
 
 export type Score = { progress:number; consequences:number; closure:number };
-export type Turn = { discovered?:boolean; at?:string; rating?:Rating; action:string; text:string; choices:string[]; score?:Score; ending?:string; provider?:string; preference?:string };
+export type Turn = { edition?:number; stage?:Stage; resolvedAction?:string; discovered?:boolean; at?:string; rating?:Rating; action:string; text:string; choices:string[]; score?:Score; ending?:string; provider?:string; preference?:string };
 const initial: Score = {progress:0, consequences:0, closure:0};
 const earliestEndingRound = 15;
 const limit = 20;
+for(const {campaign} of stories)if(campaign)validateCampaign(campaign,limit);
 const fictionSkill=matter(readFileSync(new URL("../../skills/story-fiction/SKILL.md",import.meta.url),"utf8")).content.trim();
 if(!fictionSkill) throw Error("文游写作 skill 为空");
 type EnabledModel = ModelOption & {client:AiProvider};
@@ -120,21 +123,34 @@ export class StoryGame {
     return this.providers.map(({id,label,model,client})=>({id,label,model,enabled:!!client}));
   }
   catalog(owner:string, selectedStory?:string, runId?:string) {
-    return stories.map(({id,title,genre,role,premise,opening,privateOpening,choices,redLine,goal})=>{
-      const story={id,title,genre,role,premise,opening:opening+(privateOpening?.text ?? ""),choices,redLine};
-      const count=Number(this.db.prepare("SELECT COUNT(*) AS n FROM story_runs WHERE owner=? AND story=?").get(owner,story.id)?.n ?? 0);
-      const selected=story.id===selectedStory && runId;
+    return stories.map(script=>{
+      const {id}=script;
+      const count=Number(this.db.prepare("SELECT COUNT(*) AS n FROM story_runs WHERE owner=? AND story=?").get(owner,id)?.n ?? 0);
+      const selected=id===selectedStory && runId;
       const row=selected
-        ? this.db.prepare("SELECT * FROM story_runs WHERE owner=? AND story=? AND runId=?").get(owner,story.id,runId!)
-        : this.db.prepare("SELECT * FROM story_runs WHERE owner=? AND story=? ORDER BY number DESC LIMIT 1").get(owner,story.id);
+        ? this.db.prepare("SELECT * FROM story_runs WHERE owner=? AND story=? AND runId=?").get(owner,id,runId!)
+        : this.db.prepare("SELECT * FROM story_runs WHERE owner=? AND story=? ORDER BY number DESC LIMIT 1").get(owner,id);
       if(selected && !row) reject(404,"这局游戏不存在或不属于当前账号");
       const turns:Turn[]=JSON.parse(String(row?.turns ?? "[]"));
+      const {title,genre,role,premise,opening,privateOpening,choices,redLine,goal,campaign}=forRun(script,turns[0]);
+      const story={id,title,genre,role,premise,opening:opening+(privateOpening?.text ?? ""),choices,redLine};
       const last=turns.at(-1);
-      const {dimensions,rules}=ratingFor(story.id);
+      const base=ratingFor(story.id);
+      const rules=base.rules;
+      // Leave games that already have unstructured turns on their original rules.
+      const scripted=campaign && (!last || last.stage?.version===campaign.version) ? campaign : undefined;
+      const dimensions=scripted?.dimensions ?? base.dimensions;
+      const savedRating=last?.stage && !scripted ? last.rating : undefined;
+      const values=savedRating?.values ?? valuesFor(dimensions,last?.rating?.values);
+      const stage=last?.stage ?? (scripted && stageFor(scripted,values));
+      if(scripted) {
+        story.redLine=scripted.withdraw.action;
+        story.choices=menu(scripted,stageFor(scripted,values),0,earliestEndingRound);
+      }
       const route=this.order(story.id);
       // Before routes existed, DeepSeek was the default for every story.
       const saved=last?.preference ?? (last?.provider==="deepseek" ? "" : last?.provider);
-      return {...story,...(goal ? {goal:{title:goal.title,minimums:goal.minimums,discovery:goal.discovery?.label,discovered:turns.some(t=>t.discovered)}} : {}),runId:row ? String(row.runId) : null,number:Number(row?.number ?? 0),runCount:count,earliestEndingRound,limit,rules,legacyLabels:labels(story.id),labels:dimensionLabels(dimensions),values:valuesFor(dimensions,last?.rating?.values),revision:String(row?.revision ?? ""),turns,score:last?.score ?? initial,
+      return {...story,...(stage ? {stage} : {}),...(goal ? {goal:{title:goal.title,minimums:goal.minimums,discovery:goal.discovery?.label,discovered:turns.some(t=>t.discovered)}} : {}),runId:row ? String(row.runId) : null,number:Number(row?.number ?? 0),runCount:count,earliestEndingRound,limit,rules,legacyLabels:labels(story.id),labels:savedRating?.labels ?? dimensionLabels(dimensions),values,revision:String(row?.revision ?? ""),turns,score:last?.score ?? initial,
         ending:last?.ending ?? "",provider:route.find(p=>p.id===saved)?.id ?? route[0].id};
     });
   }
@@ -143,9 +159,10 @@ export class StoryGame {
     if(body.runId!=null && (typeof body.runId!=="string" || !body.runId)) reject(400,"游戏编号无效");
     const story=this.catalog(owner,String(body.story),body.runId as string|undefined).find(item=>item.id===body.story);
     if(!story) reject(404,"剧本不存在");
-    const {dimensions}=ratingFor(story.id);
-    const rubric=ratingPrompt(dimensions);
-    const keys=dimensions.map(d=>d.key);
+    const setting=forRun(stories.find(item=>item.id===story.id)!,story.turns[0]);
+    const edition=story.turns.length ? story.turns[0].edition : 2;
+    const campaign=story.stage && setting.campaign;
+    const dimensions=campaign?.dimensions ?? ratingFor(story.id).dimensions;
     const fresh=body.restart===true;
     const round=body.regenerate;
     if(round!==undefined && (fresh || !story.runId || body.runId!==story.runId || typeof round!=="number" || !Number.isInteger(round) || round<1 || round!==story.turns.length))reject(400,"只能重新生成本局的当前回合");
@@ -171,7 +188,7 @@ export class StoryGame {
     }
     this.busy.add(owner);
     try {
-      if(!fresh) {
+      const prepareTurn=()=>{
         if(!rewrite && story.ending) reject(409,"本局已完结。");
         const finish=rewrite ? rewrite.ending==="玩家主动收尾" : body.finish===true;
         const action=finish ? "在这里为故事收尾" : rewrite?.action ?? body.action;
@@ -180,6 +197,43 @@ export class StoryGame {
         const selected=route.find(option=>option.id===(body.provider ?? story.provider));
         if(!selected) reject(400,"所选提供商尚未配置，请选择已启用的模型。");
         const backupAuthor=route.find(option=>option.model!==selected.model);
+        if(story.stage && story.stage.version!==campaign?.version)
+          reject(409,"本局需要对应版本的剧情文件，已保留原进度。");
+        if(!finish && instruction(action))reject(400,"请只写角色在现场能做的行动。规则、评分和结局由剧本判定。");
+        return {finish,action,route,selected,backupAuthor};
+      };
+      if(!fresh && campaign) {
+        const {finish,action,route,selected,backupAuthor}=prepareTurn();
+        const stage=stageFor(campaign,story.values,story.turns.at(-1)?.stage?.clues);
+        let author=selected;
+        const result=await campaignTurn({
+          campaign,stage,action:action.trim(),finish,turns:story.turns,values:story.values,rules:story.rules,
+          resolvedAction:rewrite?.resolvedAction,
+          earliest:earliestEndingRound,limit,premise:story.premise,role:story.role,preview,
+          compose:async messages=>{
+            // The player already has the authored beat. A slow writer must not stall it.
+            const budget=AbortSignal.timeout(10_000);
+            const signal=disconnect ? AbortSignal.any([disconnect,budget]) : budget;
+            for(const writer of [selected,backupAuthor]) {
+              if(!writer || signal.aborted)break;
+              try {
+                const reply=await generate(writer,messages,["move"],undefined,signal);
+                author=writer;
+                return reply;
+              } catch {
+                disconnect?.throwIfAborted();
+                checkSession();
+              }
+            }
+          }
+        });
+        disconnect?.throwIfAborted();
+        story.turns.push({...result,rating:{...result.rating,labels:story.labels},at:new Date().toISOString(),
+          action:action.trim(),provider:author.id,preference:selected.id===route[0].id ? "" : selected.id});
+      } else if(!fresh) {
+        const {finish,action,route,selected,backupAuthor}=prepareTurn();
+        const rubric=ratingPrompt(dimensions);
+        const keys=dimensions.map(d=>d.key);
         let retried=false;
         let locked:EnabledModel | undefined;
         async function write<T>(primary:EnabledModel, backup:EnabledModel | undefined, messages:ChatMessage[],
@@ -205,7 +259,6 @@ export class StoryGame {
           catch { reject(502,failure); }
         }
         const round=story.turns.length+1;
-        const setting=stories.find(item=>item.id===story.id)!;
         const offered=story.turns.at(-1)?.choices ?? setting.choices;
         const delivery=dialogueReminder(story.turns);
         const preserveWords=finish || /原话|原句|原文|逐字|一字不|复述|复读|重复|照[抄录读念]|证词|口供|引[述用]|刚才.{0,8}怎么说/u.test(action) || /推理|调查|代笔人/u.test(setting.genre+setting.role);
@@ -222,7 +275,7 @@ export class StoryGame {
           行动来源:finish ? "主动收尾" : offered.includes(action.trim()) ? "选择菜单中的这一个行动" : "玩家亲自写的行动与意图",
           ...(delivery ? {本轮对白提醒:delivery} : {}),
           ...(waitsForReply.test(action.trim()) ? {停笔位置:"玩家把话交给对方了。直接从对方开口或做决定写起。让玩家听完就知道对方怎么想。即使回答是暂时没想好，也用她平时说话的口气说出来，到这里交回下一步。"} : {})};
-        const system="你是中文互动小说作者，用第二人称写眼前的戏。剧本《"+setting.title+"》。"+setting.direction+"\n人物在开场时的打算和见闻（后来发生的事以本局经历为准）："+setting.cast+
+        const system=writingBoundary+"\n你是中文互动小说作者，用第二人称写眼前的戏。剧本《"+setting.title+"》。"+setting.direction+"\n人物在开场时的打算和见闻（后来发生的事以本局经历为准）："+setting.cast+
           " 旧存档已写过结局时，承接其后果继续。以本回合行动决定叙事速度和关注点；自由输入里和既定事实相容的人物配合、时间推进、场景转换要在本轮有实际结果。先让被问到的人按当前处境作出回应，写到玩家下一次真正能插手之处。评分依据在正文写完后填写；日常问答允许零变化。数值本身不触发雷点。普通回合不要擅自完结。以JSON对象回复，第一个字段为text，先写正文。\n"+fictionSkill+"\n";
         let ending=finish ? "玩家主动收尾" : "";
         const goal=setting.goal;
@@ -261,6 +314,7 @@ export class StoryGame {
         }
         story.turns.push({...(discovered ? {discovered:true} : {}),rating:{...rating!,labels:story.labels},at:new Date().toISOString(),action:action.trim(),text,choices,score,ending,provider:author.id,preference:selected.id===route[0].id ? "" : selected.id});
       }
+      if(!fresh && story.turns.length===1 && edition)story.turns[0].edition=edition;
       checkSession();
       const revision=randomUUID();
       this.db.exec("BEGIN IMMEDIATE");

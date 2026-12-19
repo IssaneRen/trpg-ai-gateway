@@ -5,6 +5,7 @@ import {applyRating,replyEffects} from "./ratings.js";
 import {insertRun} from "./runs.js";
 import {storyRecords,deleteStoryRecord} from "./records.js";
 import {StoryGame} from "./game.js";
+import {stories} from "./stories.js";
 import {storyProviders} from "./providers.js";
 
 const initialValues={bond:50,risk:25,resource:60};
@@ -23,6 +24,25 @@ function setup(points=1, trigger="", env:NodeJS.ProcessEnv={}) {
   return {db,game,chat,story,play,seed,providers};
 }
 
+test("改稿前的旧局继续使用当时的开场与人物，首轮重写、回看和另开一局互不影响",async()=>{
+  const s=setup();
+  const script=stories.find(item=>item.id==="affair")!;
+  script.original={premise:"旧处境",opening:"旧开场",choices:["旧行动"],cast:"旧角色",direction:"私有旧指示"};
+  try {
+    s.seed(1);
+    const old=s.story();
+    expect(old.opening).toContain("旧开场");
+    expect(JSON.stringify(old)).not.toContain("私有旧指示");
+    await s.play({runId:old.runId,regenerate:1});
+    expect(s.story().opening).toBe(old.opening);
+    expect(s.chat.mock.calls[0][0].messages[0].content).toContain("私有旧指示");
+    await s.play({restart:true});
+    await s.play();
+    expect(s.story().opening).toContain(script.opening);
+    expect(s.story().turns[0].edition).toBe(2);
+    expect(storyRecords(s.db,"a",false,new URLSearchParams("run=test-run"))).toMatchObject({opening:old.opening});
+  } finally {delete script.original;s.db.close();}
+});
 test("旧版六回合结局可续玩，可以主动收尾和重开，其他账号不可读",async()=>{
   const s=setup();
   s.seed(6);
@@ -84,6 +104,7 @@ test("并发行动只提交一次；手动选择的模型失败时只为本轮�
   s.chat.mockImplementationOnce(()=>new Promise(resolve=>{finish=resolve}));
   const first=s.play();
   await expect(s.play()).rejects.toMatchObject({statusCode:409});
+  await vi.waitFor(()=>expect(s.chat).toHaveBeenCalledTimes(1));
   finish({content:JSON.stringify({text:"进站",effects,choices:["继续","观察","询问"],progress:1,consequences:0,closure:0,trigger:""})});
   await first;
   s.providers.find(p=>p.id==="grok")!.client={chat:async()=>{throw Error("不可用")}};

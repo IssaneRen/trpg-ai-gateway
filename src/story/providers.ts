@@ -43,7 +43,7 @@ export function storyProviders(deepseek: AiProvider, model: string, env = proces
   const backup = env.STORY_DEEPSEEK_BACKUP_MODEL?.trim();
   const proxyUrl = env.STORY_OPENAI_PROXY_URL?.trim();
   const openAiProxy = proxyUrl && env.OPENAI_API_KEY?.trim() ? new ProxyAgent(proxyUrl) : undefined;
-  return [
+  const authors: ModelOption[] = [
     {id:"deepseek",label:"DeepSeek",model,client:deepseek},
     ...(dsConfig && backup && backup!==model ? [{
       id:"deepseek-backup",label:"DeepSeek · "+backup,model:backup,client:createOpenAiCompatibleProvider({...dsConfig,model:backup})
@@ -57,5 +57,17 @@ export function storyProviders(deepseek: AiProvider, model: string, env = proces
     optional("grok","Grok",env.STORY_GROK_MODEL || "grok-4.7","https://api.x.ai/v1/responses",env.XAI_API_KEY),
     optional("codex","OpenAI Codex",env.STORY_CODEX_MODEL || "gpt-6.2-sol","https://api.openai.com/v1/responses",env.OPENAI_API_KEY,openAiProxy)
   ];
+  // Older installations can run the gateway without importing the Pi runtime.
+  const [major,minor] = process.versions.node.split(".").map(Number);
+  if (env.STORY_PI === "0" || major < 22 || (major === 22 && minor < 19)) return authors;
+  for (const author of authors) {
+    const {client,id,model} = author;
+    if (client) author.client = {async chat(request) {
+      if (!request.jsonResponse) return client.chat(request);
+      const {runStoryTurn} = await import("./pi.js");
+      return runStoryTurn(client,id,model,request);
+    }};
+  }
+  return authors;
 }
 export type StoryProviders = ReturnType<typeof storyProviders>;
