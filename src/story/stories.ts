@@ -8,13 +8,28 @@ export type StoryGoal = {
   discovery?:{label:string;rule:string};
 };
 
-export type Story = {
-  id:string; genre:string; title:string; role:string; premise:string; opening:string;
-  choices:string[]; redLine:string; ratingRules:{stepLimit:number;softAt:number};
-  dimensions:Dimension[]; goal?:StoryGoal; cast:string; direction:string;
-  campaign?:Campaign;
+export type OpeningResponse = {
+  action:string; text:string; choices:string[];
+  guidance?:Record<string,string>;
+  effects:Record<string,string|number>;
+  progress:number; consequences:number; closure:number;
+};
+
+type StoryText = {
+  role?:string;
+  openingResponses?:OpeningResponse[];
+  premise:string; opening:string; choices:string[]; cast:string; direction:string;
   privateOpening?:{knownBy:string;text:string};
-  original?:Pick<Story,"premise"|"opening"|"choices"|"cast"|"direction"|"privateOpening">;
+};
+
+export type Story = StoryText & {
+  id:string; genre:string; title:string; role:string;
+  redLine:string; ratingRules:{stepLimit:number;softAt:number};
+  dimensions:Dimension[]; goal?:StoryGoal;
+  campaign?:Campaign;
+  edition?:number;
+  editions?:Record<string,StoryText & {campaign?:Campaign}>;
+  original?:StoryText;
 };
 
 export const stories: Story[] = JSON.parse(
@@ -24,6 +39,8 @@ if (!Array.isArray(stories) || !stories.length || new Set(stories.map(item => it
   throw Error("剧本目录缺失或有重复 ID");
 
 for(const story of stories) {
+  if(story.edition!==undefined && (!Number.isSafeInteger(story.edition) || story.edition<2))
+    throw Error("剧本版本无效："+story.id);
   if(!/^[a-z0-9-]+$/.test(story.id))continue;
   const file=new URL("../../data/story/"+story.id+".campaign.json",import.meta.url);
   if(existsSync(file))story.campaign=JSON.parse(readFileSync(file,"utf8"));

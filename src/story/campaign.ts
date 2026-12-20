@@ -182,7 +182,7 @@ export async function campaignTurn(request:CampaignRequest) {
     const task=move ? "本次已有结果，effects.move 填 0。根据已发生的场面和表演提示写一个细节。" :
       "优先判断本回合行动。将玩家已明确提出的行动与候选逐项比对，语义相同就在 effects.move 填对应的正整数编号。请求他人做事也算行动。同一对象围绕同一目的的连续步骤可以合为一个行动。仅提及、假设、否定、多个不同目的、指定结果或无唯一匹配时填 0。不能替玩家推理或代选。";
     const system=boundaries+"\n"+task+
-      "text 只写一句现场反应，点出眼前的人或物，15 至 40 字。用「你」称呼主角，配角用称谓。避免搁笔、抬眼、盯着、没说话。不复述原文，不引入新的道具、人物、数字、证据、决定或结论。"+
+      "text 只写一句能直接接在原文末尾的日常反应，15 至 40 字。写明谁在做什么，用「你」称呼主角，配角用称谓。没有合适的补充，text 就填「留白」。避免搁笔、抬眼、盯着、没说话。不复述原文，不引入新的道具、人物、数字、证据、决定或结论。"+
       "只返回 JSON 对象，effects 含整数 move 和空字符串 reason，text 为非空字符串，choices 为空数组，progress、consequences、closure 均为 0，trigger 为空字符串。";
     const result=await compose([{role:"system",content:system},{role:"user",content:JSON.stringify(data)}]);
     if(!move) {

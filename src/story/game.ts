@@ -8,7 +8,7 @@ import type { ModelOption, StoryProviders } from "./providers.js";
 import { applyRating, ratingFor, valuesFor, dimensionLabels, labels, type Values, ratingPrompt, replyEffects, standardRules, type Rating } from "./ratings.js";
 import {previewText,type StoryPreview} from "./preview.js";
 import { initializeRuns,insertRun } from "./runs.js";
-import { stories, type StoryGoal } from "./stories.js";
+import { stories, type StoryGoal, type OpeningResponse } from "./stories.js";
 import { forRun } from "./edition.js";
 import { campaignTurn, instruction, menu, stageFor, validateCampaign, writingBoundary, type Stage } from "./campaign.js";
 
@@ -17,7 +17,10 @@ export type Turn = { edition?:number; stage?:Stage; resolvedAction?:string; disc
 const initial: Score = {progress:0, consequences:0, closure:0};
 const earliestEndingRound = 15;
 const limit = 20;
-for(const {campaign} of stories)if(campaign)validateCampaign(campaign,limit);
+for(const {campaign,editions} of stories) {
+  if(campaign)validateCampaign(campaign,limit);
+  for(const draft of Object.values(editions ?? {}))if(draft.campaign)validateCampaign(draft.campaign,limit);
+}
 const fictionSkill=matter(readFileSync(new URL("../../skills/story-fiction/SKILL.md",import.meta.url),"utf8")).content.trim();
 if(!fictionSkill) throw Error("文游写作 skill 为空");
 type EnabledModel = ModelOption & {client:AiProvider};
@@ -104,6 +107,31 @@ function chapter(previous:Score, round:number, result:StoryReply, previousValues
   return {score,text,choices,ending,rating,discovered};
 }
 
+function openingChapter(reply:OpeningResponse, values:Values, rules:typeof standardRules, goal?:StoryGoal) {
+  return chapter(initial,1,{...reply,trigger:""},values,rules,goal);
+}
+
+// A published branch must be playable before the first customer opens it.
+for(const story of stories) {
+  const {dimensions,rules}=ratingFor(story.id);
+  for(const draft of [story,...Object.values(story.editions ?? {})]) {
+    if(!draft.openingResponses)continue;
+    const answers=draft.openingResponses;
+    if(draft.campaign || answers.length!==3 || draft.choices.length!==3 ||
+      !draft.choices.every(a=>answers.some(r=>r.action===a)) || new Set(draft.choices).size!==3)
+      throw Error("开场行动与对应段落不匹配："+story.id);
+    for(const r of answers) {
+      if(!r.text.trim() || r.choices.length!==3 ||
+        [r.action,...r.choices].some(a=>!a || a!==a.trim() || a.length>360 || instruction(a)))
+        throw Error("开场选项无效："+story.id);
+      if(r.guidance && Object.entries(r.guidance).some(([choice,hint])=>
+        !r.choices.includes(choice) || typeof hint!=="string" || !hint.trim()))
+        throw Error("后续场景与可选行动不匹配："+story.id);
+      openingChapter(r,valuesFor(dimensions),rules,story.goal);
+    }
+  }
+}
+
 export class StoryGame {
   private busy = new Set<string>();
   constructor(private db:DatabaseSync, private providers:StoryProviders, private env=process.env,
@@ -160,7 +188,7 @@ export class StoryGame {
     const story=this.catalog(owner,String(body.story),body.runId as string|undefined).find(item=>item.id===body.story);
     if(!story) reject(404,"剧本不存在");
     const setting=forRun(stories.find(item=>item.id===story.id)!,story.turns[0]);
-    const edition=story.turns.length ? story.turns[0].edition : 2;
+    const edition=story.turns.length ? story.turns[0].edition : setting.edition ?? 2;
     const campaign=story.stage && setting.campaign;
     const dimensions=campaign?.dimensions ?? ratingFor(story.id).dimensions;
     const fresh=body.restart===true;
@@ -197,7 +225,7 @@ export class StoryGame {
         const selected=route.find(option=>option.id===(body.provider ?? story.provider));
         if(!selected) reject(400,"所选提供商尚未配置，请选择已启用的模型。");
         const backupAuthor=route.find(option=>option.model!==selected.model);
-        if(story.stage && story.stage.version!==campaign?.version)
+        if((edition!==undefined && edition!==(setting.edition ?? 2)) || (story.stage && story.stage.version!==campaign?.version))
           reject(409,"本局需要对应版本的剧情文件，已保留原进度。");
         if(!finish && instruction(action))reject(400,"请只写角色在现场能做的行动。规则、评分和结局由剧本判定。");
         return {finish,action,route,selected,backupAuthor};
@@ -259,6 +287,12 @@ export class StoryGame {
           catch { reject(502,failure); }
         }
         const round=story.turns.length+1;
+        const opening=round===1 && !finish ? setting.openingResponses?.find(r=>r.action===action.trim()) : undefined;
+        // Only the authored page and its exact choice can narrow the writer's brief.
+        const first=story.turns[0];
+        const notes=round===2 && !finish ? setting.openingResponses?.find(r=>
+          r.action===first.action && r.text===first.text)?.guidance : undefined;
+        const note=notes && Object.hasOwn(notes,action.trim()) ? notes[action.trim()] : undefined;
         const offered=story.turns.at(-1)?.choices ?? setting.choices;
         const delivery=dialogueReminder(story.turns);
         const preserveWords=finish || /原话|原句|原文|逐字|一字不|复述|复读|重复|照[抄录读念]|证词|口供|引[述用]|刚才.{0,8}怎么说/u.test(action) || /推理|调查|代笔人/u.test(setting.genre+setting.role);
@@ -270,12 +304,15 @@ export class StoryGame {
         const context={...(setting.goal ? {本局目标:setting.goal.title,达标数值:setting.goal.minimums} : {}),玩家身份:setting.role,处境:setting.premise,开场:setting.opening,
           ...(setting.privateOpening ? {私下背景:{开场知情人:setting.privateOpening.knownBy,事实:setting.privateOpening.text,
             使用条件:"其他人物只从本局当面听到或看到的事出发。怀疑可以问出缘由；提及隐情里的地点、经过或当事人，需要本局先有她获知该细节的具体事件。"}} : {}),
+          ...(opening && rewrite ? {重写依据:opening.text,要求:"保留这段里查到的事实及知情范围，只重写表达。"} : {}),
           历史:history,
           状态名称:story.labels,当前状态:story.values,回合:round,最早常规收尾回合:earliestEndingRound,回合上限:limit,本回合行动:action.trim(),
           行动来源:finish ? "主动收尾" : offered.includes(action.trim()) ? "选择菜单中的这一个行动" : "玩家亲自写的行动与意图",
           ...(delivery ? {本轮对白提醒:delivery} : {}),
           ...(waitsForReply.test(action.trim()) ? {停笔位置:"玩家把话交给对方了。直接从对方开口或做决定写起。让玩家听完就知道对方怎么想。即使回答是暂时没想好，也用她平时说话的口气说出来，到这里交回下一步。"} : {})};
-        const system=writingBoundary+"\n你是中文互动小说作者，用第二人称写眼前的戏。剧本《"+setting.title+"》。"+setting.direction+"\n人物在开场时的打算和见闻（后来发生的事以本局经历为准）："+setting.cast+
+        const brief=note ? "本场只用玩家已读到的事实和本轮指定的结果。" :
+          setting.direction+"\n人物在开场时的打算和见闻（后来发生的事以本局经历为准）："+setting.cast;
+        const system=writingBoundary+"\n你是中文互动小说作者，用第二人称写眼前的戏。剧本《"+setting.title+"》。"+brief+
           " 旧存档已写过结局时，承接其后果继续。以本回合行动决定叙事速度和关注点；自由输入里和既定事实相容的人物配合、时间推进、场景转换要在本轮有实际结果。先让被问到的人按当前处境作出回应，写到玩家下一次真正能插手之处。评分依据在正文写完后填写；日常问答允许零变化。数值本身不触发雷点。普通回合不要擅自完结。以JSON对象回复，第一个字段为text，先写正文。\n"+fictionSkill+"\n";
         let ending=finish ? "玩家主动收尾" : "";
         const goal=setting.goal;
@@ -285,12 +322,20 @@ export class StoryGame {
         let rating:Rating|undefined;
         let score=story.score, text="", choices:string[]=[];
         let author=selected;
-        if(!finish) {
+        if(opening && !rewrite) {
+          ({score,text,choices,rating,discovered}=openingChapter(opening,story.values,story.rules,goal));
+          disconnect?.throwIfAborted();
+          checkSession();
+          preview?.({type:"reset"});
+          preview?.({type:"delta",text});
+          disconnect?.throwIfAborted();
+        } else if(!finish) {
           const failure=route.length>1 ? "续写失败，进度已保留。请在「续写作者」中手动换个模型再试。" : "续写失败，当前仅启用一个模型，进度已保留，请稍后再试。";
           const reply=await write(selected,backupAuthor,[{role:"system",content:system+rubric+
             (discovery ? " 此外 effects 必须包含单独事件字段 goalFound（整数）。"+discovery.rule+" 本轮实际满足填1，其余填0。此前找到："+(discovered?"是":"否")+"。已找到的人继续留在剧情中。" : "")+
             " 普通回合必须返回这个完整结构，字段名逐一照写：{\"text\":\"剧情\",\"choices\":[\"行动一\",\"行动二\",\"行动三\"],\"progress\":0,\"consequences\":0,\"closure\":0,\"trigger\":\"\",\"effects\":" + JSON.stringify({...Object.fromEntries(chapterKeys.map(key=>[key,0])),reason:"评分依据"}) + "}。progress、consequences、closure是本轮带来的目标推进、选择产生的后果、已回收线索或承诺，每项为0至3整数（无0，轻微1，显著2，决定性3）。"+
-            " trigger平时返回空字符串。唯一雷点："+setting.redLine+" 只有本轮已经发生且全部条件满足才用一句话写明事实；设想、玩笑、否定、普通挫折均不触发。不可自行编造雷点来结束。"},
+            " trigger平时返回空字符串。唯一雷点："+setting.redLine+" 只有本轮已经发生且全部条件满足才用一句话写明事实；设想、玩笑、否定、普通挫折均不触发。不可自行编造雷点来结束。"+
+            (note ? "\n本轮结果已由剧本确定。把它写成眼前一小段戏，约九十到一百六十字。说定的事情本轮要做完，不能改口或临时加条件。没交代的事留给玩家，下一步只从已读到的事情里选。\n"+note : "")},
             {role:"user",content:JSON.stringify(context)}],result=>chapter(score,round,result,story.values,story.rules,goal,discovered),failure,chapterKeys);
           ({score,text,choices,ending,rating,discovered}=reply.value);
           author=reply.author;
