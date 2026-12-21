@@ -30,6 +30,11 @@ function num(v: unknown, min: number, max: number): number {
 function id(v: unknown) {
   return /^[a-zA-Z0-9_-]{1,80}$/.test(str(v,80)) ? String(v) : invalid();
 }
+function picture(value: unknown) {
+  const pic = obj(value);
+  if (!/^data:image\/(png|jpeg|webp);base64,[A-Za-z0-9+/]+=*$/.test(str(pic.src,8388660))) invalid();
+  if (pic.frames !== undefined && pic.frames !== 36) invalid();
+}
 function music(v: unknown, allowTier = false) {
   const value = str(v,16*1024*1024);
   if (!(allowTier && value === "tier") && !/^(audrey|klein|carter|san|a|b|c|d|synth|silent)$/.test(value)
@@ -93,13 +98,27 @@ export function validate(config: Obj) {
       beats += num(s[card+"Beats"] ?? 0,0,128);
       str(s[card+"Text"] ?? "",4000);
     }
+    if (s.hook !== undefined) {
+      if (map || !s.introBeats) invalid();
+      for (const pic of list(s.hook,3)) picture(pic);
+    }
     for (const row of list(s.segments,500)) {
       const e = obj(row);
       str(e.title,200,true);
       str(e.text,8000);
       str(e.source,4000);
       num(e.value,-1e15,1e15);
-      beats += num(e.beats,0.125,128);
+      const span = num(e.beats,0.125,128);
+      beats += span;
+      if (e.live !== undefined) {
+        if (map) invalid();
+        const live = obj(e.live);
+        picture(live);
+        beats += num(live.beats,1,32);
+        if (live.caption !== undefined) str(live.caption,30);
+        if (live.leadBeats !== undefined) num(live.leadBeats,0,span);
+        if (live.music !== undefined && !/^data:audio\/[\w.+-]+;base64,[A-Za-z0-9+/]+=*$/.test(str(live.music,16777300))) invalid();
+      }
       if (!effects.includes(str(e.effect,10))) invalid();
       num(e.x,0,1000);
       num(e.y,0,1000);

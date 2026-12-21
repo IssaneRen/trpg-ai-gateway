@@ -42,6 +42,11 @@ it("requires site sessions, protects presets and binds immutable cuts to their s
     expect((await call(admin,payload,"","viewer")).status).toBe(403);
     expect((await call(admin,payload,"","admin","https://other.example")).status).toBe(403);
     expect((await call(admin,{...payload,config:{...config,bpm:0}})).status).toBe(400);
+    const live={src:"data:image/png;base64,AAAA",beats:8};
+    for(const bad of [{...live,beats:0},{...live,leadBeats:5},{...live,music:"https://example.org"},live]){
+      const segments=Array.from({length:bad===live?101:1},()=>({...script.segments[0],live:bad}));
+      expect((await call(admin,{...payload,config:{...config,scripts:[{...script,segments}]}})).status).toBe(400);
+    }
     const lock={scriptId:"s",digest:"",videoHash:"a".repeat(64)};
     expect((await call(admin,{...payload,lock})).status).toBe(409);
     lock.digest=createHash("sha256").update(JSON.stringify({settings,script})).digest("hex");
@@ -55,12 +60,12 @@ it("requires site sessions, protects presets and binds immutable cuts to their s
       const extra={...script,id:"bad",...bad};
       expect((await call(admin,{config:{...saved,scripts:[...saved.scripts,extra]},revision:1})).status).toBe(400);
     }
-    const copy={...script,id:"copy",aspect:"classic",category:"小说"};
+    const copy={...script,segments:[{...script.segments[0],live}],id:"copy",aspect:"classic",category:"小说"};
     expect((await call(admin,{config:{...saved,scripts:[copy]},revision:1})).status).toBe(409);
     expect((await call(admin,{config:{...saved,bpm:150,scripts:[...saved.scripts,copy]},revision:1})).status).toBe(200);
     expect((await (await call(viewer)).json()).docs[0].config.scripts[0].lock.settings.bpm).toBe(120);
     const loaded=(await (await call(viewer)).json()).docs[0].config;
-    expect(loaded.scripts[1]).toMatchObject({aspect:"classic",category:"小说"});
+    expect(loaded.scripts[1]).toMatchObject({aspect:"classic",category:"小说",segments:[{live}]});
     expect(loaded.scripts[0].aspect).toBeUndefined();
     const klein = {...script,id:"klein"};
     const tuned = {...script,id:"tuned",scoreId:"klein",score:{music:"san",bpm:112}};
