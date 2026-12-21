@@ -356,6 +356,7 @@ export function createApp(config: RuntimeConfig = loadRuntimeConfig(), options: 
   let opening: Promise<Accounts> | undefined;
   let accounts: Accounts | undefined;
   let fuTables: import("./writing/fu-table.js").FuTables | undefined;
+  let writingBooks: import("./writing/books.js").WritingBooks | undefined;
   let videos: import("./video/studio.js").VideoStudio | undefined;
   let quiz: import("./clocktower/quiz.js").ClocktowerQuiz | undefined;
   let diary: ModuleDiary | undefined;
@@ -612,6 +613,35 @@ export function createApp(config: RuntimeConfig = loadRuntimeConfig(), options: 
           }
         } else reject(405, "不支持的操作");
         writeJson(response, 200, {owner,games,providers:storyGame.options()}, corsHeaders);
+        return;
+      }
+      if (url.pathname.startsWith("/api/writing/books") && request.method !== "OPTIONS") {
+        const store = await accountStore();
+        const identity = () => {
+          const user = store.current(sessionKey(request) || "");
+          if (!user) reject(401, "请先登录");
+          if (user.role !== "admin" || request.headers["x-writing-account"] !== user.playerId)
+            reject(403, "仅当前管理员可访问");
+          return String(user.playerId);
+        };
+        const owner = identity();
+        const route = /^\/api\/writing\/books(?:\/([\w-]{1,128})(?:\/chapters\/([\w-]{1,128})(?:\/([1-9]\d{0,14}))?)?)?$/.exec(url.pathname);
+        if (!route) reject(404, "地址无效");
+        const [, id, chapter, revision] = route;
+        writingBooks ??= new (await import("./writing/books.js")).WritingBooks(store.db);
+        let result: unknown;
+        if (request.method === "GET") {
+          if (!id) result = writingBooks.list(owner);
+          else if (!chapter) result = writingBooks.read(owner,id);
+          else if (!revision) result = writingBooks.history(owner,id,chapter);
+          else result = writingBooks.version(owner,id,chapter,Number(revision));
+        } else if (request.method === "POST" && !id) {
+          if (request.headers["content-type"]?.split(";")[0] !== "application/json") reject(415, "需要 JSON");
+          const bytes = await readBoundedBody(request, 16 * 1024 * 1024);
+          const data = JSON.parse(Buffer.from(bytes).toString("utf8"));
+          result = writingBooks.save(identity(), data);
+        } else reject(405, "不支持的操作");
+        writeJson(response, 200, result, corsHeaders);
         return;
       }
       if (url.pathname.startsWith("/api/writing/tables") && request.method !== "OPTIONS") {
