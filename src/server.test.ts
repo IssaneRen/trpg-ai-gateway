@@ -476,6 +476,66 @@ async function withServer<T>(
   }
 }
 
+describe("圣诞树交换礼物", () => {
+  it("校验真实账号与来源，同一机会的并发请求只抽一次，重启后仍可按请求编号读回", async () => {
+    const { Accounts } = await import("./auth/accounts.js");
+    const fixture = createFixture();
+    try {
+      const store = await Accounts.open(fixture.config);
+      const [owner,member,other] = await Promise.all(["pine","snow","star"].map(async id => {
+        await store.create(id,id,"test-password");
+        return {cookie:"__Host-issane=" + await store.login(id,"test-password"),
+          "x-christmas-account":id,"content-type":"application/json"};
+      }));
+      await store.edit("pine",{nickname:"青松",avatar:"data:image/png;base64,AQID"});
+      store.db.close();
+      const path = "/api/christmas/trees";
+      let treePath = "";
+      let received = "";
+      await withServer(fixture.config,new FakeProvider(),async base => {
+        const url = base + path;
+        expect((await fetch(url)).status).toBe(401);
+        const post = (url:string,headers:Record<string,string>,body:unknown,method="POST") =>
+          fetch(url,{method,headers,body:JSON.stringify(body)});
+        expect((await post(url,{cookie:owner.cookie,"content-type":"application/json"},{})).status).toBe(403);
+        expect((await post(url,{...owner,origin:"https://other.example"},{})).status).toBe(403);
+        expect((await post(url,{...owner,"x-christmas-account":"snow"},{})).status).toBe(403);
+        const creation = await Promise.all([post(url,owner,{}),post(url,owner,{})]);
+        expect(creation.map(r=>r.status).sort()).toEqual([200,409]);
+        const {id} = await creation.find(r=>r.ok)!.json();
+        treePath = path + "/" + id;
+        const tree = base + treePath;
+        expect((await fetch(tree,{headers:other})).status).toBe(403);
+        expect((await fetch(tree+"/candidates",{headers:owner})).status).toBe(200);
+        const avatar = base + "/api/christmas/avatars/pine";
+        expect((await fetch(avatar)).status).toBe(401);
+        expect((await fetch(avatar,{headers:member})).headers.get("content-type")).toBe("image/png");
+        expect((await post(tree+"/members",owner,{ids:["snow"]},"PUT")).status).toBe(200);
+        expect((await post(tree+"/drawing",member,{drawing:true},"PUT")).status).toBe(403);
+        expect((await post(tree+"/drawing",owner,{drawing:true},"PUT")).status).toBe(200);
+        const pending = await Promise.all([1,2].map(() => post(tree+"/gifts",member,{requestId:"give",sender:"pine"})));
+        for (const res of pending) expect(await res.json()).toMatchObject({chances:1,gifts:[{sender:{id:"snow"}}]});
+        for (const requestId of ["1","2"]) {
+          const response = await post(tree+"/gifts",owner,{requestId,message:"秘密卡片",name:"雪球"});
+          expect(await response.text()).not.toMatch(/秘密卡片|雪球/);
+        }
+        const competing = await Promise.all(["first","second"].map(requestId=>post(tree+"/draw",member,{requestId})));
+        expect(competing.map(r=>r.status).sort()).toEqual([200,409]);
+        received = competing[0].ok ? "first" : "second";
+        const result = await competing.find(r=>r.ok)!.json();
+        expect(result).toMatchObject({tree:{giftCount:2,chances:0},draw:{name:"雪球",message:"秘密卡片"}});
+        expect(await (await fetch(tree,{headers:owner})).text()).not.toMatch(/秘密卡片|雪球/);
+      });
+      await withServer(fixture.config,new FakeProvider(),async base => {
+        const replay = await fetch(base+treePath+"/draw",{
+          method:"POST",headers:member,body:JSON.stringify({requestId:received}),
+        });
+        expect(await replay.json()).toMatchObject({tree:{giftCount:2,chances:0},draw:{name:"雪球",message:"秘密卡片"}});
+      });
+    } finally { rmSync(fixture.root,{recursive:true,force:true}); }
+  });
+});
+
 describe("FU shared writing desks", () => {
   it("isolates shared images and enforces the per-desk, per-uploader quota atomically", async () => {
     const { Accounts } = await import("./auth/accounts.js");

@@ -358,6 +358,7 @@ export function createApp(config: RuntimeConfig = loadRuntimeConfig(), options: 
   let fuTables: import("./writing/fu-table.js").FuTables | undefined;
   let writingBooks: import("./writing/books.js").WritingBooks | undefined;
   let videos: import("./video/studio.js").VideoStudio | undefined;
+  let christmas: import("./christmas/trees.js").ChristmasTrees | undefined;
   let quiz: import("./clocktower/quiz.js").ClocktowerQuiz | undefined;
   let diary: ModuleDiary | undefined;
   let reading: ReadingCommunity | undefined;
@@ -503,6 +504,40 @@ export function createApp(config: RuntimeConfig = loadRuntimeConfig(), options: 
           if (actor.id !== current.id || current.id !== request.headers["x-video-account"]) reject(403,"账号已变更");
           writeJson(response,200,{actor:current,docs:videos.save(current,data)},corsHeaders);
         } else reject(405,"请求方式不支持");
+        return;
+      }
+      if (url.pathname.startsWith("/api/christmas/") && request.method !== "OPTIONS") {
+        const store = await accountStore();
+        const identity = () => {
+          const user = store.current(sessionKey(request) || "");
+          if (!user) reject(401, "请先登录");
+          return {id:String(user.playerId),admin:user.role === "admin"};
+        };
+        const actor = identity();
+        const expected = request.headers["x-christmas-account"];
+        if (expected !== undefined && actor.id !== expected) reject(403,"账号已变更");
+        christmas ??= new (await import("./christmas/trees.js")).ChristmasTrees(store.db);
+        const avatar = /^\/api\/christmas\/avatars\/([^/]+)$/.exec(url.pathname);
+        if (avatar && request.method === "GET") {
+          const file = christmas.avatar(actor,decodeURIComponent(avatar[1]));
+          writeBinary(response,200,file.bytes,{...corsHeaders,"content-type":file.type,"x-content-type-options":"nosniff"});
+          return;
+        }
+        const match = /^\/api\/christmas\/trees(?:\/([^/]+)(?:\/([^/]+))?)?$/.exec(url.pathname);
+        if (!match) reject(404,"接口不存在");
+        const [,id,action] = match;
+        if (request.method === "GET") {
+          writeJson(response,200,christmas.read(actor,id,action),corsHeaders);
+          return;
+        }
+        const method = !id || action === "gifts" || action === "draw" ? "POST" :
+          ["members","theme","drawing"].includes(action) ? "PUT" : null;
+        if (request.method !== method) reject(405,"请求方式不支持");
+        if (request.headers["content-type"]?.split(";")[0] !== "application/json") reject(415,"需要 JSON");
+        const body = JSON.parse(Buffer.from(await readBoundedBody(request,64*1024)).toString("utf8"));
+        const current = identity();
+        if (current.id !== expected) reject(403,"账号已变更");
+        writeJson(response,200,christmas.write(current,id,action,body),corsHeaders);
         return;
       }
       if (url.pathname === "/api/clocktower" && request.method !== "OPTIONS") {
