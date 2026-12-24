@@ -1768,3 +1768,51 @@ describe("统一账号", () => {
     });
   });
 });
+
+describe("管理员分镜稿", () => {
+  it("分别校验目录、读写权限、账号切换、来源、文件名与保存版本", async () => {
+    const {Accounts} = await import("./auth/accounts.js");
+    const fixture = createFixture();
+    try {
+      const store = await Accounts.open(fixture.config);
+      const [admin,viewer,verified] = await Promise.all(["admin","registered","verified"].map(async id=>{
+        await store.create(id,id,"test-password",id);
+        return {cookie:"__Host-issane="+await store.login(id,"test-password"),
+          "content-type":"application/json","x-video-account":id};
+      }));
+      store.db.close();
+      const path = "/api/video-studio/storyboards";
+      const shot = {start:0,end:12,title:"开场",kind:"远景",role:"引入",visual:"街角",notes:"",edit:"",image:"景别 01.jpg"};
+      const document = {id:"sample",name:"仅管理员可读的稿件",fps:24,shots:[shot,{...shot,start:12,end:30}],
+        captions:[{start:8,end:20,summary:"跨镜说明",text:""}]};
+      await withServer(fixture.config,new FakeProvider(),async base=>{
+        const url = base + path;
+        const post = (headers:Record<string,string>,doc:unknown=document,revision=0) =>
+          fetch(url,{method:"POST",headers,body:JSON.stringify({document:doc,revision})});
+        expect((await post({...admin,"x-video-account":"viewer"})).status).toBe(403);
+        expect((await post({...admin,origin:"https://other.example"})).status).toBe(403);
+        expect((await post({"content-type":"application/json",cookie:admin.cookie})).status).toBe(403);
+        for (const patch of [{start:1},{end:0},{src:"ignored"},{notes:"data:image/png;base64,AA=="},
+          ...["../file.jpg","dir\\file.png","https://a.test/p.png","data:image/png;base64,AA==","file.js"].map(image=>({image}))]) {
+          expect((await post(admin,{...document,shots:[{...shot,...patch},document.shots[1]]})).status).toBe(400);
+        }
+        expect((await post(admin,{...document,captions:[{...document.captions[0],end:31}]})).status).toBe(400);
+        expect((await post(admin)).status).toBe(200);
+        expect((await post(admin)).status).toBe(409);
+        for (const headers of [{},viewer,verified]) {
+          const status = "cookie" in headers ? 403 : 401;
+          for (const target of [url,url+"/sample"]) expect((await fetch(target,{headers})).status).toBe(status);
+          expect((await post(headers)).status).toBe(status);
+        }
+        expect(await (await fetch(url,{headers:admin})).json()).toMatchObject([{name:document.name,revision:1}]);
+        const edit = {...document,name:"第二版"};
+        expect((await Promise.all([post(admin,edit,1),post(admin,edit,1)])).map(r=>r.status).sort()).toEqual([200,409]);
+      });
+      await withServer(fixture.config,new FakeProvider(),async base=>{
+        const result = await fetch(base+path+"/sample",{headers:admin});
+        expect(result.headers.get("cache-control")).toContain("no-store");
+        expect(await result.json()).toMatchObject({revision:2,document:{...document,name:"第二版"}});
+      });
+    } finally { rmSync(fixture.root,{recursive:true,force:true}); }
+  });
+});

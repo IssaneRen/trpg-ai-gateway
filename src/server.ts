@@ -486,6 +486,28 @@ export function createApp(config: RuntimeConfig = loadRuntimeConfig(), options: 
           return {id:String(user.playerId), name:String(user.displayName), admin:user.role === "admin"};
         };
         const actor = identity();
+        const board = /^\/api\/video-studio\/storyboards(?:\/([a-zA-Z0-9_-]{1,80}))?$/.exec(url.pathname);
+        if (board) {
+          if (!actor.admin) reject(403,"仅管理员可访问分镜稿");
+          const expected = request.headers["x-video-account"];
+          if (expected !== undefined && expected !== actor.id) reject(403,"账号已变更");
+          const {Storyboards} = await import("./video/storyboards.js");
+          const boards = new Storyboards(db.db);
+          if (request.method === "GET") {
+            writeJson(response,200,board[1] ? boards.read(board[1]) : boards.list(),corsHeaders);
+            return;
+          }
+          if (request.method !== "POST" || board[1]) reject(405,"请求方式不支持");
+          if (request.headers["content-type"]?.split(";")[0] !== "application/json") reject(415,"需要 JSON");
+          const raw = await readBoundedBody(request,2*1024*1024);
+          const current = identity();
+          if (!current.admin || actor.id !== current.id || expected !== current.id) reject(403,"账号已变更");
+          let data: unknown;
+          try { data = JSON.parse(Buffer.from(raw).toString("utf8")); }
+          catch { reject(400,"JSON 格式错误"); }
+          writeJson(response,200,boards.save(data),corsHeaders);
+          return;
+        }
         const {VideoStudio,audioFile} = await import("./video/studio.js");
         if (url.pathname !== "/api/video-studio") {
           const match = /^\/api\/video-studio\/audio\/([^/]+)$/.exec(url.pathname);
