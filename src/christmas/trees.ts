@@ -45,7 +45,13 @@ export class ChristmasTrees {
         sender TEXT NOT NULL REFERENCES accounts(id), name TEXT NOT NULL, message TEXT NOT NULL, giveKey TEXT NOT NULL,
         recipient TEXT REFERENCES accounts(id), drawnAt INTEGER, drawKey TEXT,
         CHECK(sender != recipient), UNIQUE(tree,sender,giveKey), UNIQUE(tree,recipient,drawKey));
-      CREATE INDEX IF NOT EXISTS christmas_history ON christmas_gifts(tree,drawnAt DESC);`);
+      CREATE INDEX IF NOT EXISTS christmas_history ON christmas_gifts(tree,drawnAt DESC);
+      CREATE TABLE IF NOT EXISTS christmas_limits(
+        tree TEXT NOT NULL REFERENCES christmas_trees(id), account TEXT NOT NULL,
+        maxGifts INTEGER NOT NULL CHECK(maxGifts>=0), PRIMARY KEY(tree,account));
+      CREATE TABLE IF NOT EXISTS christmas_removed(
+        tree TEXT NOT NULL REFERENCES christmas_trees(id), sender TEXT NOT NULL,
+        giveKey TEXT NOT NULL, PRIMARY KEY(tree,sender,giveKey));`);
   }
 
   avatar(actor: Actor, id: string) {
@@ -97,13 +103,14 @@ export class ChristmasTrees {
     const members = rows.filter(row => row.member && !row.deleted).map(row => people.get(String(row.id))!);
     const gifts: { id: string; sender: Person }[] = [];
     const draws: Draw[] = [];
-    let chances = 0;
+    const limits = this.limits(id);
+    let chances = 0, sentCount = 0;
     const history = this.db.prepare(`SELECT id,sender,recipient,drawnAt,
         CASE WHEN recipient=? THEN name END AS name, CASE WHEN recipient=? THEN message END AS card
       FROM christmas_gifts WHERE tree=? ORDER BY drawnAt DESC,rowid DESC`).all(actor.id,actor.id,id);
     for (const row of history) {
       const sender = people.get(String(row.sender))!;
-      if (sender.id === actor.id) chances++;
+      if (sender.id === actor.id) { chances++; sentCount++; }
       if (row.recipient === null) {
         gifts.push({id:String(row.id),sender});
       } else {
@@ -120,7 +127,9 @@ export class ChristmasTrees {
     return {
       id, owner:people.get(tree.owner)!, canEnter:true, drawing:!!tree.drawing, theme:tree.theme,
       memberCount:members.length, giftCount:gifts.length, members, gifts:gifts.reverse(), draws,
-      chances, canManage:tree.canManage, canGive:!!tree.member,
+      chances:Math.max(0,chances), owed:Math.max(0,-chances), canManage:tree.canManage, canGive:!!tree.member,
+      sentCount, giftLimit:limits.get(actor.id) ?? limits.get("") ?? null,
+      ...(tree.canManage && {limits:Object.fromEntries(limits)}),
     };
   }
 
@@ -157,6 +166,8 @@ export class ChristmasTrees {
         } else {
           if (!tree.canManage) reject(403, "只有树主和管理员可以操作");
           if (action === "members") this.invite(tree,body.ids);
+          else if (action === "gift-limit") this.setLimit(tree.id,body);
+          else if (action === "remove-gifts") this.removeGifts(tree.id,body);
           else if (action === "theme") {
             this.db.prepare("UPDATE christmas_trees SET theme=? WHERE id=?").run(theme(body.theme),id);
           } else if (action === "drawing") {
@@ -186,6 +197,41 @@ export class ChristmasTrees {
     }
   }
 
+  // The empty account holds the tree default. Member limits survive re-invitation.
+  private limits(tree: string) {
+    const rows = this.db.prepare("SELECT account,maxGifts FROM christmas_limits WHERE tree=?").all(tree);
+    return new Map(rows.map(row => [String(row.account), Number(row.maxGifts)]));
+  }
+
+  private setLimit(tree: string, {account,limit}: Input) {
+    if (typeof account !== "string" || (account && !this.db.prepare(
+      "SELECT 1 FROM christmas_members WHERE tree=? AND account=?").get(tree,account)))
+      reject(400, "请选择本树成员");
+    if (limit === null) {
+      this.db.prepare("DELETE FROM christmas_limits WHERE tree=? AND account=?").run(tree,account);
+      return;
+    }
+    if (typeof limit !== "number" || !Number.isSafeInteger(limit) || limit < 0)
+      reject(400, "上限须为非负整数");
+    this.db.prepare(`INSERT INTO christmas_limits(tree,account,maxGifts) VALUES(?,?,?)
+      ON CONFLICT(tree,account) DO UPDATE SET maxGifts=excluded.maxGifts`).run(tree,account,limit);
+  }
+
+  private removeGifts(tree: string, {sender,ids}: Input) {
+    if (typeof sender !== "string" || !Array.isArray(ids) || !ids.length)
+      reject(400, "请选择待删除的礼物");
+    const remove = this.db.prepare(`DELETE FROM christmas_gifts
+      WHERE tree=? AND sender=? AND id=? AND recipient IS NULL RETURNING giveKey`);
+    const remember = this.db.prepare("INSERT INTO christmas_removed(tree,sender,giveKey) VALUES(?,?,?)");
+    for (const id of ids) {
+      if (typeof id !== "string") reject(400, "礼物编号无效");
+      const row = remove.get(tree,sender,id);
+      if (!row) reject(409, "礼物已被抽走或移除，请重新选择");
+      // Keep only the request key so a delayed retry cannot recreate the gift.
+      remember.run(tree,sender,row.giveKey);
+    }
+  }
+
   private give(tree: string, sender: string, key: string, {name = "", message: input = ""}: Input) {
     if (typeof name !== "string" || [...name.trim()].length > 60) reject(400, "礼物名称最多 60 字");
     if (typeof input !== "string" || [...input.trim()].length > 300) reject(400, "贺卡最多 300 字");
@@ -193,7 +239,16 @@ export class ChristmasTrees {
     const old = this.db.prepare("SELECT name,message FROM christmas_gifts WHERE tree=? AND sender=? AND giveKey=?")
       .get(tree,sender,key);
     if (old && (old.message !== message || old.name !== name.trim())) reject(409, "操作编号已用于另一份礼物");
-    if (!old) this.db.prepare("INSERT INTO christmas_gifts(id,tree,sender,name,message,giveKey) VALUES(?,?,?,?,?,?)")
+    if (old) return;
+    if (this.db.prepare("SELECT 1 FROM christmas_removed WHERE tree=? AND sender=? AND giveKey=?").get(tree,sender,key))
+      reject(409, "这份礼物已被移除");
+    const limits = this.limits(tree);
+    const limit = limits.get(sender) ?? limits.get("");
+    if (limit !== undefined) {
+      const row = this.db.prepare("SELECT count(*) AS n FROM christmas_gifts WHERE tree=? AND sender=?").get(tree,sender)!;
+      if (Number(row.n) >= limit) reject(409, `已达到送礼上限（${limit} 份）`);
+    }
+    this.db.prepare("INSERT INTO christmas_gifts(id,tree,sender,name,message,giveKey) VALUES(?,?,?,?,?,?)")
       .run(randomUUID(),tree,sender,name.trim(),message,key);
   }
 

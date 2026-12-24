@@ -2,7 +2,7 @@ import { rmSync, mkdtempSync, mkdirSync, readdirSync, writeFileSync } from "node
 import { readFile, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { hashToken, type TokenHashRecord } from "./auth/tokens.js";
 import { createApp } from "./server.js";
 import type { RuntimeConfig } from "./config.js";
@@ -513,6 +513,15 @@ describe("圣诞树交换礼物", () => {
         expect((await post(tree+"/members",owner,{ids:["snow"]},"PUT")).status).toBe(200);
         expect((await post(tree+"/drawing",member,{drawing:true},"PUT")).status).toBe(403);
         expect((await post(tree+"/drawing",owner,{drawing:true},"PUT")).status).toBe(200);
+        const limit = {account:"snow",limit:1};
+        expect((await post(tree+"/gift-limit",member,limit,"PUT")).status).toBe(403);
+        expect((await post(tree+"/gift-limit",owner,limit,"PUT")).status).toBe(200);
+        const raced = await Promise.all(["a","b"].map(requestId=>post(tree+"/gifts",member,{requestId})));
+        expect(raced.map(r=>r.status).sort()).toEqual([200,409]);
+        const {gifts} = await raced.find(r=>r.ok)!.json();
+        const deletion = {sender:"snow",ids:[gifts[0].id]};
+        expect((await post(tree+"/remove-gifts",member,deletion,"PUT")).status).toBe(403);
+        expect((await post(tree+"/remove-gifts",owner,deletion,"PUT")).status).toBe(200);
         const pending = await Promise.all([1,2].map(() => post(tree+"/gifts",member,{requestId:"give",sender:"pine"})));
         for (const res of pending) expect(await res.json()).toMatchObject({chances:1,gifts:[{sender:{id:"snow"}}]});
         for (const requestId of ["1","2"]) {
@@ -1575,9 +1584,23 @@ describe("统一账号", () => {
   it("自助注册仅限新普通账号，统计仅限管理员", async () => {
     const fixture = createFixture();
     await withServer(fixture.config, new FakeProvider(), async base => {
+      const setup = await fetch(base + "/api/account/setup", {
+        method: "POST", headers: {"content-type":"application/json", authorization:"Bearer " + keeperToken},
+        body: JSON.stringify({password:"fixture-password"})
+      });
+      const admin = { "content-type":"application/json", cookie:setup.headers.get("set-cookie")!.split(";")[0] };
+      const invites = base + "/api/account/invites";
+      const issue = (hours: number, maxUses: number) => fetch(invites, {
+        method:"POST", headers:admin, body:JSON.stringify({hours, maxUses})
+      });
+      expect((await fetch(invites)).status).toBe(401);
+      expect((await issue(0, 1)).status).toBe(400);
+      expect((await issue(169, 1)).status).toBe(400);
+      expect((await issue(1, 1.5)).status).toBe(400);
+      const { code, id } = await (await issue(24, 2)).json();
       const post = (id: string, password="fixture-password") => fetch(base + "/api/account/register", {
         method: "POST", headers: {"content-type":"application/json"},
-        body: JSON.stringify({id, nickname:"读者", password, role:"admin", isKeeper:true})
+        body: JSON.stringify({id, nickname:"读者", password, role:"admin", isKeeper:true, inviteCode:code})
       });
       const stats = base + "/api/admin/audit?view=visits&days=1";
       expect((await fetch(stats)).status).toBe(401);
@@ -1589,11 +1612,54 @@ describe("统一账号", () => {
       const headers = {cookie:result.headers.get("set-cookie")!.split(";")[0]};
       expect(await (await fetch(base+"/api/account/me",{headers})).json()).toMatchObject({id:"reader",role:"registered"});
       expect((await post("READER")).status).toBe(409);
+      expect(await (await fetch(invites,{headers:admin})).json()).toEqual([
+        {id, suffix:code.slice(-5), expiresAt:expect.any(Number), used:1, maxUses:2}
+      ]);
+      expect((await fetch(invites,{headers})).status).toBe(403);
+      expect((await fetch(invites,{method:"POST", headers})).status).toBe(403);
+      expect((await fetch(invites+"/"+id,{method:"DELETE", headers})).status).toBe(403);
+      expect((await fetch(invites+"/"+id,{method:"DELETE", headers:admin})).status).toBe(200);
+      expect((await post("other")).status).toBe(400);
       expect((await fetch(stats,{headers})).status).toBe(403);
       expect((await fetch(base+"/api/account/keeper",{headers})).status).toBe(403);
-      for(let i=0;i<5;i++) await post("admin");
+      for(let i=0;i<4;i++) await post("admin");
       expect((await post("another")).status).toBe(429);
     });
+  });
+
+  it("无邀请码不能注册，重启保留名额，并发不能超额，到期立即失效", async () => {
+    const fixture = createFixture();
+    const { Accounts } = await import("./auth/accounts.js");
+    const store = await Accounts.open(fixture.config);
+    const shared = store.issueInvite(1, 2);
+    const expiring = store.issueInvite(1, 1);
+    await store.register("first", "甲", "fixture-password", shared.code);
+    store.db.close();
+    try {
+      await withServer(fixture.config, new FakeProvider(), async base => {
+        const post = (id: string, inviteCode?: string) => fetch(base + "/api/account/register", {
+          method: "POST", headers: {"content-type":"application/json"},
+          body: JSON.stringify({id, nickname:"读者", password:"fixture-password", inviteCode})
+        });
+        expect((await post("missing")).status).toBe(400);
+        const unavailable = async (response: Response) => {
+          expect(response.status).toBe(400);
+          expect(await response.json()).toEqual({ error: "邀请码无效、已过期或名额已满，请向管理员索取新码" });
+        };
+        await unavailable(await post("wrong", "unknown"));
+        const results = await Promise.all([post("second", shared.code), post("third", shared.code)]);
+        expect(results.map(r => r.status).sort()).toEqual([200,400]);
+        await unavailable(await post("fourth", shared.code));
+        const clock = vi.spyOn(Date, "now").mockReturnValue(expiring.expiresAt);
+        try {
+          await unavailable(await post("expired", expiring.code));
+        } finally {
+          clock.mockRestore();
+        }
+      });
+    } finally {
+      rmSync(fixture.root, {recursive:true, force:true});
+    }
   });
 
   it("按旧 PL 身份登录，区分访客与管理员，重启不会重置密码或恢复删号", async () => {

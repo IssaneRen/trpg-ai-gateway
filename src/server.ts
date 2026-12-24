@@ -531,7 +531,7 @@ export function createApp(config: RuntimeConfig = loadRuntimeConfig(), options: 
           return;
         }
         const method = !id || action === "gifts" || action === "draw" ? "POST" :
-          ["members","theme","drawing"].includes(action) ? "PUT" : null;
+          ["members","theme","drawing","gift-limit","remove-gifts"].includes(action) ? "PUT" : null;
         if (request.method !== method) reject(405,"请求方式不支持");
         if (request.headers["content-type"]?.split(";")[0] !== "application/json") reject(415,"需要 JSON");
         const body = JSON.parse(Buffer.from(await readBoundedBody(request,64*1024)).toString("utf8"));
@@ -794,7 +794,7 @@ export function createApp(config: RuntimeConfig = loadRuntimeConfig(), options: 
                 || config.supportedPlayerIds.some(p => p.toLowerCase() === id)
                 || config.tokenHashRecords.some(p => p.playerId.toLowerCase() === id)) reject(409, "账号 ID 已保留");
             if (typeof input.password !== "string" || input.password.trim().length < 8) reject(400, "密码至少 8 位");
-            await db.create(id, input.nickname, input.password, "registered");
+            await db.register(id, input.nickname, input.password, input.inviteCode);
           }
           const key = await db.login(input.id, input.password);
           if (record !== undefined) getAudit().identify(record,String(db.current(key)!.playerId));
@@ -822,6 +822,13 @@ export function createApp(config: RuntimeConfig = loadRuntimeConfig(), options: 
           else {
             if (user.role !== "admin") reject(403, "需要管理员");
             if (action === "/keeper" && method === "GET") result = { ok: true };
+            else if (action === "/invites" && method === "GET")
+              result = db.activeInvites();
+            else if (action === "/invites" && method === "POST") {
+              const input = await json();
+              result = db.issueInvite(input.hours, input.maxUses);
+            } else if (/^\/invites\/\d+$/.test(action) && method === "DELETE")
+              db.revokeInvite(action.slice("/invites/".length));
             else if (action === "/users" && method === "GET")
               result = db.list();
             else if (action === "/users" && method === "POST") {

@@ -36,6 +36,10 @@ export class Accounts {
     db.exec(`PRAGMA busy_timeout=5000;
       CREATE TABLE IF NOT EXISTS accounts(id TEXT PRIMARY KEY COLLATE NOCASE,nickname TEXT NOT NULL,avatar TEXT NOT NULL DEFAULT '',role TEXT NOT NULL CHECK(role IN ('admin','verified','registered')),password TEXT NOT NULL,deleted INTEGER NOT NULL DEFAULT 0);
       CREATE TABLE IF NOT EXISTS sessions(hash TEXT PRIMARY KEY, id TEXT NOT NULL, expires INTEGER NOT NULL);
+      CREATE TABLE IF NOT EXISTS registration_invites(
+        id INTEGER PRIMARY KEY AUTOINCREMENT, hash TEXT UNIQUE NOT NULL, suffix TEXT NOT NULL,
+        expiresAt INTEGER NOT NULL, maxUses INTEGER NOT NULL, used INTEGER NOT NULL DEFAULT 0
+      );
       CREATE INDEX IF NOT EXISTS session_owner ON sessions(id);`);
     try {
       for (const pl of config.tokenHashRecords.filter(
@@ -72,6 +76,52 @@ export class Accounts {
       )
       .all();
   }
+  issueInvite(hours: unknown, maxUses: unknown) {
+    if (typeof hours !== "number" || !Number.isInteger(hours) || hours < 1 || hours > 168)
+      reject(400, "有效期须为 1 至 168 个整小时");
+    if (typeof maxUses !== "number" || !Number.isInteger(maxUses) || maxUses < 1 || maxUses > 100)
+      reject(400, "注册人数须为 1 至 100 的整数");
+    const code = randomBytes(16).toString("base64url");
+    const now = Date.now();
+    const expiresAt = now + hours * 3600000;
+    this.db.prepare("DELETE FROM registration_invites WHERE expiresAt<=? OR used>=maxUses").run(now);
+    const info = this.db.prepare(
+      "INSERT INTO registration_invites(hash,suffix,expiresAt,maxUses) VALUES(?,?,?,?)",
+    ).run(digest(code), code.slice(-5), expiresAt, maxUses);
+    return { id: Number(info.lastInsertRowid), code, suffix: code.slice(-5), expiresAt, maxUses, used: 0 };
+  }
+  activeInvites() {
+    return this.db.prepare(
+      "SELECT id,suffix,expiresAt,maxUses,used FROM registration_invites WHERE expiresAt>? AND used<maxUses ORDER BY id DESC",
+    ).all(Date.now());
+  }
+  revokeInvite(id: string) {
+    this.db.prepare("DELETE FROM registration_invites WHERE id=?").run(id);
+  }
+  async register(id: string, nick: unknown, pass: unknown, inviteCode: unknown) {
+    const code = typeof inviteCode === "string" ? inviteCode.trim() : "";
+    if (!code) reject(400, "请输入邀请码");
+    const key = digest(code);
+    const unavailable = "邀请码无效、已过期或名额已满，请向管理员索取新码";
+    if (!this.db.prepare(
+      "SELECT 1 FROM registration_invites WHERE hash=? AND expiresAt>? AND used<maxUses",
+    ).get(key, Date.now())) reject(400, unavailable);
+
+    const password = await hash(pass);
+    // Recheck after hashing and reserve the slot in the same transaction as the account.
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      const slot = this.db.prepare(
+        "UPDATE registration_invites SET used=used+1 WHERE hash=? AND expiresAt>? AND used<maxUses",
+      ).run(key, Date.now());
+      if (!slot.changes) reject(400, unavailable);
+      this.insert(accountId(id), nick, "registered", password);
+      this.db.exec("COMMIT");
+    } catch (error) {
+      this.db.exec("ROLLBACK");
+      throw error;
+    }
+  }
   async create(
     idInput: unknown,
     nick: unknown,
@@ -79,13 +129,16 @@ export class Accounts {
     role = "registered",
   ) {
     const id = accountId(idInput);
+    this.insert(id, nick, role, await hash(pass));
+    return this.profile(id);
+  }
+  private insert(id: string, nick: unknown, role: string, password: string) {
     const info = this.db
       .prepare(
         "INSERT OR IGNORE INTO accounts(id,nickname,role,password) VALUES(?,?,?,?)",
       )
-      .run(id, field(nick, 40).trim(), role, await hash(pass));
+      .run(id, field(nick, 40).trim(), role, password);
     if (!info.changes) reject(409, "账号 ID 已使用");
-    return this.profile(id);
   }
   async login(idInput: unknown, password: unknown) {
     const id = accountId(idInput);

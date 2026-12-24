@@ -122,3 +122,72 @@ it("跨树独立计次、幂等和成员权限，注销后保留历史记录而�
   expect(service.read(bob,id)).toMatchObject({memberCount:2,draws:[{sender:{nickname:"已注销",avatar:""}}]});
   expect(() => service.avatar(admin,"ann")).toThrow();
 });
+
+it("全员和个人上限只由管理者设置，包含已抽走的礼物，重试、重启和重新受邀不重置", () => {
+  change(owner,"members",{ids:["bob","ann"]});
+  const limit = (account: string, limit: unknown) => change(admin,"gift-limit",{account,limit});
+  expect(() => change(bob,"gift-limit",{account:"",limit:1})).toThrow("管理员");
+  for (const n of [-1,1.5,"2",undefined]) expect(() => limit("",n)).toThrow("整数");
+  expect(() => limit("admin",1)).toThrow("成员");
+  change(owner,"gift-limit",{account:"",limit:1});
+  expect(limit("bob",2)).toMatchObject({limits:{"":1,bob:2}});
+  expect(service.read(ann,id)).not.toHaveProperty("limits");
+  expect(give(ann,"1")).toMatchObject({giftLimit:1,sentCount:1});
+  give(ann,"1");
+  expect(() => give(ann,"2")).toThrow("上限");
+  give(bob,"1");
+  change(owner,"drawing",{drawing:true});
+  draw(bob,"first");
+  expect(() => give(ann,"3")).toThrow("上限");
+  change(owner,"members",{ids:[]});
+  change(owner,"members",{ids:["bob","ann"]});
+  service = new ChristmasTrees(db);
+  expect(give(bob,"2")).toMatchObject({giftLimit:2,sentCount:2});
+  expect(() => give(bob,"3")).toThrow("上限");
+  limit("bob",null);
+  expect(service.read(bob,id)).toMatchObject({giftLimit:1,sentCount:2,giftCount:2});
+  limit("",0);
+  expect(() => give(owner,"1")).toThrow("上限");
+  limit("",null);
+  expect(give(bob,"3")).toMatchObject({giftLimit:null,sentCount:3});
+});
+
+it("删除限定本树、指定送礼人和未抽礼盒，旧请求不能重建礼物，整批校验失败时回滚", () => {
+  change(owner,"members",{ids:["bob"]});
+  give(bob,"1","隐藏","私密卡片");
+  give(bob,"2");
+  const {gifts} = service.read(owner,id) as {gifts:{id:string}[]};
+  const ids = gifts.map(g=>g.id);
+  const remove = (actor: typeof owner, sender: string, ids: string[]) =>
+    change(actor,"remove-gifts",{sender,ids});
+  expect(() => remove(bob,"bob",ids)).toThrow("管理员");
+  expect(() => remove(admin,"owner",ids)).toThrow("移除");
+  const other = service.write(bob,undefined,undefined,{}) as {id:string};
+  expect(() => service.write(bob,other.id,"remove-gifts",{sender:"bob",ids})).toThrow("移除");
+  expect(() => remove(owner,"bob",[ids[0],"missing"])).toThrow("移除");
+  expect(service.read(bob,id)).toMatchObject({chances:2,giftCount:2});
+  change(owner,"members",{ids:[]});
+  expect(remove(admin,"bob",[ids[0]])).toMatchObject({giftCount:1});
+  change(owner,"members",{ids:["bob"]});
+  expect(() => give(bob,"1","隐藏","私密卡片")).toThrow("移除");
+  expect(service.read(bob,id)).toMatchObject({chances:1,sentCount:1});
+  give(bob,"3");
+  const remaining = service.read(admin,id) as {gifts:{id:string}[]};
+  expect(remove(owner,"bob",remaining.gifts.map(g=>g.id))).toMatchObject({giftCount:0});
+  expect(service.read(bob,id)).toMatchObject({chances:0,sentCount:0});
+});
+
+it("已领礼物和贺卡不被删除，送礼机会用完后删礼物需要补挂，不能多抽", () => {
+  change(owner,"members",{ids:["bob"]});
+  change(owner,"drawing",{drawing:true});
+  change(owner,"gift-limit",{account:"bob",limit:1});
+  give(owner,"1","红茶","秘密");
+  give(bob,"1");
+  const {draw:received,tree} = draw(bob,"1") as {draw:{giftId:string},tree:{gifts:{id:string}[]}};
+  expect(() => change(owner,"remove-gifts",{sender:"owner",ids:[received.giftId]})).toThrow("抽走");
+  change(admin,"remove-gifts",{sender:"bob",ids:[tree.gifts[0].id]});
+  expect(service.read(bob,id)).toMatchObject({chances:0,owed:1,draws:[{message:"秘密"}]});
+  expect(give(bob,"2")).toMatchObject({chances:0,owed:0,giftCount:1});
+  give(owner,"2");
+  expect(() => draw(bob,"2")).toThrow("先送");
+});
