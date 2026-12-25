@@ -486,6 +486,25 @@ export function createApp(config: RuntimeConfig = loadRuntimeConfig(), options: 
           return {id:String(user.playerId), name:String(user.displayName), admin:user.role === "admin"};
         };
         const actor = identity();
+        if (url.pathname === "/api/video-studio/map-music") {
+          if (!actor.admin || request.headers["x-video-account"] !== actor.id) reject(403,"请使用管理员账号");
+          const {MapMusic} = await import("./video/map-music.js");
+          const draft = new MapMusic(db.db,config.workbenchRootDir,actor.id);
+          if (request.method === "GET") {
+            writeJson(response,200,draft.read(),corsHeaders);
+            return;
+          }
+          if (request.method !== "POST") reject(405,"请求方式不支持");
+          if (request.headers["content-type"]?.split(";")[0] !== "application/json") reject(415,"需要 JSON");
+          const raw = await readBoundedBody(request,28*1024*1024);
+          const current = identity();
+          if (!current.admin || current.id !== actor.id) reject(403,"账号已变更");
+          let data: unknown;
+          try { data = JSON.parse(Buffer.from(raw).toString("utf8")); }
+          catch { reject(400,"JSON 格式错误"); }
+          writeJson(response,200,draft.save(data),corsHeaders);
+          return;
+        }
         const board = /^\/api\/video-studio\/storyboards(?:\/([a-zA-Z0-9_-]{1,80}))?$/.exec(url.pathname);
         if (board) {
           if (!actor.admin) reject(403,"仅管理员可访问分镜稿");
